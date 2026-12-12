@@ -1,13 +1,14 @@
 """买卖决策仪表盘(多维度聚合 → 多空对照 + 综合信号)。
 
 旗舰脚本: 把全部模块的判断压缩成一页纸,回答"当下偏买还是偏卖"。
-聚合六维(每维失败不致命,跳过并标注):
-  ① 技术面(30%): calc_technical_score 综合分
-  ② 估值面(15%): 估值历史百分位(便宜=高分)
-  ③ 资金面(20%): 主力大单净流入方向 + 沽空压力
-  ④ 期权定位(10%): P/C 比率 + IV 贵贱(仅美股)
-  ⑤ 分析师(15%): 评级共识 + 目标价空间
-  ⑥ 事件风险: 临近财报最多削弱 7 分看多信号，独立于方向评分
+聚合五类方向输入，另外列出波动率相对定价及事件风险。
+  ① 技术面(权重30): calc_technical_score 综合分
+  ② 估值面(权重15): 估值历史百分位(便宜=高分)
+  ③ 资金面(权重20): 大单净流比例的历史分位，样本不足时使用连续比例
+  ④ 期权定位(权重10): 仅美股成交量 P/C。IV/HV 单独评价波动率
+  ⑤ 分析师(权重15): 评级共识 + 目标价空间
+  波动率相对定价只衡量 IV 相对 HV 的高低。
+  事件风险只削弱偏多信号，财报及大盘环境合计最多扣 15 分。
 
 输出:
   - 方向维度得分和覆盖权重，财报风险单列
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 from datetime import datetime
 
@@ -38,6 +40,8 @@ for _p in (os.path.normpath(os.path.join(_HERE, "..")), _HERE,
         sys.path.insert(0, _p)
 
 import common  # noqa: E402
+import signal_history  # noqa: E402
+import signal_model  # noqa: E402
 from calc_technical_score import score as tech_score  # noqa: E402
 from common import (  # noqa: E402
     days_to_years,
@@ -64,15 +68,17 @@ from get_iv_history import maybe_record_daily_iv  # noqa: E402
 from get_market_regime import assess_market_regime  # noqa: E402
 from get_valuation_percentile import analyze as val_analyze  # noqa: E402
 
-WEIGHTS = {"技术面": 30, "估值面": 15, "资金面": 20, "期权定位": 10, "分析师": 15}
-MIN_COVERAGE_WEIGHT = 60
+WEIGHTS = signal_model.WEIGHTS
+MIN_COVERAGE_WEIGHT = signal_model.MIN_COVERAGE_WEIGHT
 EVENT_PENALTY = 7
-MAX_EVENT_PENALTY = 15
+MAX_EVENT_PENALTY = signal_model.MAX_EVENT_PENALTY
 
 
-def _dim_technical(symbol: str, bulls: list, bears: list) -> tuple[float | None, str]:
+def _dim_technical(symbol: str, bulls: list, bears: list, meta: dict | None = None) -> tuple[float | None, str]:
     try:
         r = tech_score(symbol, quiet=True)
+        if meta is not None:
+            meta.update({k: r.get(k) for k in ('as_of', 'intraday_bar', 'score_basis', 'dropped_bars')})
         for s in (r.get("signals") or [])[:4]:
             if s.startswith("🟢"):
                 bulls.append(f"技术: {s[2:]}")
@@ -101,29 +107,29 @@ def _dim_valuation(symbol: str, bulls: list, bears: list) -> tuple[float | None,
         return None, f"数据失败({str(e)[:30]})"
 
 
-def _dim_capital(symbol: str, bulls: list, bears: list) -> tuple[float | None, str]:
+def _dim_capital(symbol: str, bulls: list, bears: list, meta: dict | None = None) -> tuple[float | None, str]:
     try:
         cap = get_capital_flow_snapshot(symbol)
-        net_large = to_float((cap.get("net") or {}).get("large"))
-        li = to_float((cap.get("capital_in") or {}).get("large"))
-        lo = to_float((cap.get("capital_out") or {}).get("large"))
-        gross = li + lo if li is not None and lo is not None and li >= 0 and lo >= 0 else None
-        s = None
+        flow = signal_history.capital_signal(symbol, cap, (meta or {}).get('as_of'))
+        if meta is not None:
+            meta['capital_flow'] = flow
+        s = flow['score']
         detail = []
-        if net_large is not None and gross and abs(net_large) <= gross:
-            ratio = net_large / gross
-            s = 50 + 50 * max(-1, min(1, ratio / 0.10))
-            if cap.get("unit_verified"):
-                amount = f"{net_large / 1e4:+.0f}万(当地货币)"
-            elif abs(net_large) >= 100:
-                amount = f"{net_large:+,.0f}(源数值，货币单位未核实)"
+        if s is not None:
+            net, ratio = flow['net'], flow['ratio']
+            unit = '按配置换算' if cap.get('unit_verified') else '源数值，货币单位未核实'
+            amount = f'{net:+,.0f}({unit})' if abs(net) >= 100 else f'{net:+g}({unit})'
+            detail.append(f'大单净额 {amount}，净流比例 {ratio:+.2%}')
+            if flow['percentile'] is not None:
+                detail.append(f"此前 {flow['samples']} 个收盘样本中处于 {flow['percentile']}% 分位")
+                if s != 50:
+                    (bulls if s > 50 else bears).append(f"资金: 大单净流比例 {ratio:+.2%}，历史分位 {s:.1f}%")
             else:
-                amount = f"{net_large:+g}(源数值，货币单位未核实)"
-            detail.append(f"大单净额 {amount}")
-            if ratio:
-                (bulls if ratio > 0 else bears).append(
-                    f"资金: 大单净额 {amount}，占大单总流量 {ratio:+.0%}"
-                )
+                detail.append(f"按原始比例计分，可比样本 {flow['samples']}")
+                if ratio:
+                    (bulls if ratio > 0 else bears).append(f'资金: 大单净额 {amount}，占大单总流量 {ratio:+.2%}')
+        else:
+            detail.append(flow.get('reason') or '无大单数据')
         # 沽空: 港股卖空成交占比按阈值计分。美股是 FINRA 空头成交量占比,含做市商对冲,
         # 各股常态水平不同(2026-11 实测 17%~58%),绝对值不反映看空情绪 —— 只展示、不计分
         try:
@@ -141,7 +147,7 @@ def _dim_capital(symbol: str, bulls: list, bears: list) -> tuple[float | None, s
                     if len(earlier) >= 3:
                         text += f",此前均值 {sum(earlier) / len(earlier):.0%}"
                     detail.append(text + ")")
-                else:
+                elif symbol.upper().endswith('.HK'):
                     s = 50 if s is None else s
                     detail.append(f"沽空率 {latest:.0%}")
                     if latest >= 0.3:
@@ -159,58 +165,68 @@ def _dim_capital(symbol: str, bulls: list, bears: list) -> tuple[float | None, s
         return None, f"数据失败({str(e)[:30]})"
 
 
-def _dim_options(symbol: str, bulls: list, bears: list, price: float | None = None) -> tuple[float | None, str]:
-    if not symbol.upper().endswith(".US"):
-        return None, "非美股，期权维度不适用"
+def _volatility(symbol: str, price: float | None) -> dict:
+    result = {'score': None, 'iv_hv_ratio': None, 'status': 'unavailable'}
+    exps = get_option_expirations(symbol)
+    spot = get_underlying_price(symbol) if price is None else price
+    ref = regular_session_price(symbol, spot) if spot else None
+    if not ref or not exps:
+        return result
+    for expiry in rank_tenor_expiries(exps, 30 * 365 / 252):
+        iv = to_float(get_atm_iv(get_option_chain(symbol, expiry), ref))
+        if not iv or iv <= 0:
+            continue
+        days = days_to_years(expiry) * 252
+        if days <= 0:
+            continue
+        window = max(2, round(days))
+        sample = hv_window(get_kline_adjusted(symbol, count=window + 2), symbol, window)
+        result.update(sample, expiry=expiry, iv_pct=round(100 * iv, 2), hv_days=window)
+        hv = sample['historical_volatility']
+        if hv and hv > 0:
+            result.update(score=round(100 * iv / (iv + hv), 1), iv_hv_ratio=round(iv / hv, 3),
+                          status='premium' if iv / hv > 1.3 else 'discount' if iv / hv < .8 else 'aligned')
+        elif hv == 0:
+            result['status'] = 'zero_hv'
+        return result
+    return result
+
+
+def _dim_options(symbol: str, bulls: list, bears: list, price: float | None = None,
+                 meta: dict | None = None) -> tuple[float | None, str]:
+    if not symbol.upper().endswith('.US'):
+        return None, '非美股，期权维度不适用'
+    parts = []
     try:
-        s = 50.0
-        parts = []
-        pc = get_option_volume_realtime(symbol).get("pc_ratio")
-        if pc is not None:
-            parts.append(f"P/C {pc:.2f}")
-            if pc > 1.0:
-                s -= 15
-                bears.append(f"期权: P/C 比率 {pc:.2f}(看跌对冲偏重)")
-            elif pc < 0.7:
-                s += 10
-                bulls.append(f"期权: P/C 比率 {pc:.2f}(偏多)")
-        # IV vs HV —— 期限必须对齐,且若目标期限的新挂牌周链尚无 IV 则依次回退到有有效 IV 的最近期限链。
-        exps = get_option_expirations(symbol)
-        if exps:
-            spot = get_underlying_price(symbol) if price is None else price
-            atm_ref = (regular_session_price(symbol, spot) or spot) if spot else None
-            chosen_exp = iv = None
-            if atm_ref:
-                for cand in rank_tenor_expiries(exps, 30 * 365 / 252):
-                    chain = get_option_chain(symbol, cand)
-                    cand_iv = get_atm_iv(chain, atm_ref)
-                    if cand_iv and cand_iv > 0:
-                        chosen_exp, iv = cand, cand_iv
-                        break
-            if iv and chosen_exp:
-                try:
-                    hv_win = max(2, round(days_to_years(chosen_exp) * 252))
-                except ValueError:
-                    hv_win = 30
-                klines = get_kline_adjusted(symbol, count=hv_win + 2)
-                hv = hv_window(klines, symbol, hv_win)['historical_volatility']
-                if hv:
-                    parts.append(f"IV/HV {iv/hv:.2f}")
-                    if iv / hv > 1.3:
-                        s += 5  # IV 贵 → 卖方占优,对持有正股者偏中性偏正(收租机会)
-                        bulls.append(f"期权: IV 偏贵(IV/HV {iv/hv:.2f},卖权收租机会)")
-                    elif iv / hv < 0.8:
-                        s -= 5
-        maybe_record_daily_iv(symbol)
-        return (max(min(s, 100), 0), ", ".join(parts)) if parts else (None, "无数据")
-    except Exception as e:
-        return None, f"数据失败({str(e)[:30]})"
+        pc = to_float(get_option_volume_realtime(symbol).get('pc_ratio'))
+    except Exception:
+        pc = None
+    score = None
+    if pc is not None and pc >= 0:
+        parts.append(f'P/C {pc:.2f}')
+        score = 35.0 if pc > 1 else 60.0 if pc < .7 else 50.0
+        if score != 50:
+            (bulls if score > 50 else bears).append(f'期权: 成交量 P/C {pc:.2f}，可能含对冲')
+    else:
+        parts.append('P/C 不可用，方向不计分')
+    try:
+        vol = _volatility(symbol, price)
+    except Exception as exc:
+        vol = {'score': None, 'iv_hv_ratio': None, 'status': 'unavailable', 'reason': str(exc)[:60]}
+    if meta is not None:
+        meta.update(volatility=vol, pc_ratio=pc)
+    if vol['iv_hv_ratio'] is not None:
+        parts.append(f"IV/HV {vol['iv_hv_ratio']:.2f}（独立展示）")
+    maybe_record_daily_iv(symbol)
+    return score, ', '.join(parts)
 
 
-def _dim_analyst(symbol: str, bulls: list, bears: list) -> tuple[float | None, str]:
+def _dim_analyst(symbol: str, bulls: list, bears: list, meta: dict | None = None) -> tuple[float | None, str]:
     try:
         r = analyst_analyze(symbol, quiet=True)
-        rat = r.get("rating") or {}
+        rat = r.get('rating') or {}
+        if meta is not None:
+            meta['industry'] = (rat.get('industry') or {}).get('name')
         total = to_float(rat.get("total"), 0) or 0
         if total <= 0:
             return None, "无评级覆盖"
@@ -244,6 +260,8 @@ def _dim_event(
     *,
     include_regime: bool = False,
     regime_out: dict | None = None,
+    shared_regime: dict | None = None,
+    meta: dict | None = None,
 ) -> tuple[float | None, str]:
     market = symbol.rsplit(".", 1)[-1].upper() if "." in symbol else "US"
     earn_pen: float | None = None
@@ -275,6 +293,8 @@ def _dim_event(
         earn_err = f"数据失败({str(e)[:30]})"
         earn_note = earn_err
 
+    if meta is not None:
+        meta.update(earnings_penalty=earn_pen, regime_penalty=None)
     if not include_regime:
         if earn_err is not None:
             return None, earn_err
@@ -283,11 +303,13 @@ def _dim_event(
     reg_pen = 0.0
     reg_note = ""
     try:
-        reg = assess_market_regime(market)
+        reg = shared_regime if shared_regime is not None else assess_market_regime(market)
         if isinstance(reg, dict) and reg.get("regime") and reg.get("regime") != "unknown":
             if regime_out is not None:
                 regime_out.update(reg)
-            reg_pen = to_float(reg.get("max_bull_penalty"), 0.0) or 0.0
+            reg_pen = min(12.0, max(0.0, to_float(reg.get('max_bull_penalty')) or 0.0))
+            if meta is not None:
+                meta['regime_penalty'] = reg_pen
             summary = reg.get("summary") or ""
             label = reg.get("label") or reg.get("regime")
             if reg["regime"] in ("risk_off", "caution"):
@@ -305,52 +327,57 @@ def _dim_event(
     return total_pen, note
 
 
-def analyze(symbol: str, output_json: bool = False, include_regime: bool = True, *, quiet: bool = False) -> dict:
+def _quality(summary: dict, meta: dict, include_regime: bool) -> dict:
+    warnings = [f'{k}缺失' for k in summary['missing_dimensions']]
+    flow = meta['capital_flow']
+    if flow.get('basis') == 'raw_ratio':
+        warnings.append('大单历史不足或尚未收盘，采用原始比例' if flow.get('as_of') else '资金时间未知，采用原始比例')
+    if flow.get('reason'):
+        warnings.append(flow['reason'])
+    if meta['volatility'].get('status') in ('unavailable', 'zero_hv'):
+        warnings.append('IV/HV 相对定价不可用')
+    if flow.get('warning'):
+        warnings.append(flow['warning'])
+    if meta.get('intraday_bar'):
+        warnings.append('盘中日 K 尚未收盘')
+    if not meta.get('as_of') or meta.get('dropped_bars') or (meta.get('score_basis') or 100) < 95:
+        warnings.append('技术窗口或日期不完整')
+    if meta.get('earnings_penalty') is None:
+        warnings.append('财报日期未知')
+    if include_regime and meta.get('regime_penalty') is None:
+        warnings.append('市场环境未知')
+    level = 'insufficient' if summary['directional_score'] is None else 'partial' if warnings else 'complete'
+    return {'level': level, 'warnings': warnings, 'coverage_pct': summary['coverage_pct']}
+
+
+def analyze(symbol: str, output_json: bool = False, include_regime: bool = True, *, quiet: bool = False,
+            record: bool = False, model: dict | None = None, shared_regime: dict | None = None) -> dict:
+    symbol = symbol.strip().upper()
+    started = common.market_now(symbol)
     price = get_underlying_price(symbol)
     bulls: list[str] = []
     bears: list[str] = []
-
+    meta: dict = {'capital_flow': {'basis': 'unavailable', 'closed': False},
+                  'volatility': {'score': None, 'iv_hv_ratio': None, 'status': 'not_applicable'}}
     dims = {
-        "技术面": _dim_technical(symbol, bulls, bears),
-        "估值面": _dim_valuation(symbol, bulls, bears),
-        "资金面": _dim_capital(symbol, bulls, bears),
-        "期权定位": _dim_options(symbol, bulls, bears, price=price),
-        "分析师": _dim_analyst(symbol, bulls, bears),
+        '技术面': _dim_technical(symbol, bulls, bears, meta),
+        '估值面': _dim_valuation(symbol, bulls, bears),
+        '资金面': _dim_capital(symbol, bulls, bears, meta),
+        '期权定位': _dim_options(symbol, bulls, bears, price=price, meta=meta),
+        '分析师': _dim_analyst(symbol, bulls, bears, meta),
     }
-
-    total_w = 0.0
-    acc = 0.0
-    dim_out = {}
-    for name, (score_v, note) in dims.items():
-        if score_v is None:
-            dim_out[name] = {"score": None, "weight": WEIGHTS[name], "detail": note}
-            continue
-        acc += score_v * WEIGHTS[name]
-        total_w += WEIGHTS[name]
-        dim_out[name] = {"score": round(score_v, 1), "weight": WEIGHTS[name], "detail": note}
     regime_box: dict = {}
+    risk_factors: list[str] = []
     event_penalty, event_note = _dim_event(
-        symbol, bulls, bears, include_regime=include_regime, regime_out=regime_box
-    )
-    coverage_ok = total_w >= MIN_COVERAGE_WEIGHT and dims["技术面"][0] is not None
-    directional_score = acc / total_w if coverage_ok else None
-    # 风险只能削弱看多信号，财报日期与大盘逆风不将原本看空得分进一步压低或伪造多头。
-    composite = (round(directional_score - min(event_penalty or 0, max(directional_score - 50, 0)), 1)
-                 if directional_score is not None else None)
-    applicable_weight = sum(WEIGHTS.values()) - (0 if symbol.upper().endswith(".US") else WEIGHTS["期权定位"])
-
-    if composite is None:
-        signal = "数据不足"
-    elif composite >= 70:
-        signal = "🟢🟢 看多"
-    elif composite >= 55:
-        signal = "🟢 偏多"
-    elif composite > 45:
-        signal = "⚪ 中性"
-    elif composite > 30:
-        signal = "🔴 偏空"
-    else:
-        signal = "🔴🔴 看空"
+        symbol, risk_factors, risk_factors, include_regime=include_regime, regime_out=regime_box,
+        shared_regime=shared_regime, meta=meta)
+    day = meta.get('as_of') or started.date().isoformat()
+    weights, calibration = signal_model.select_weights(symbol, meta.get('industry'), regime_box.get('regime'), day, model)
+    scores = {k: v for k, (v, _) in dims.items()}
+    summary = signal_model.aggregate(symbol, scores, event_penalty, weights)
+    dim_out = {k: {'score': round(v, 1) if v is not None else None, 'weight': round(weights.get(k, 0), 3),
+                   'detail': note} for k, (v, note) in dims.items()}
+    risk_score = round(100 * event_penalty / MAX_EVENT_PENALTY, 1) if event_penalty is not None else None
 
     result = {
         "symbol": symbol,
@@ -358,20 +385,31 @@ def analyze(symbol: str, output_json: bool = False, include_regime: bool = True,
         "underlying_price_source": get_underlying_price_info(symbol),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "dimensions": dim_out,
-        "composite_score": composite,
-        "directional_score": round(directional_score, 1) if directional_score is not None else None,
-        "coverage_weight": total_w,
-        "applicable_weight": applicable_weight,
-        "minimum_coverage_weight": MIN_COVERAGE_WEIGHT,
-        "required_dimensions": ["技术面"],
-        "event_risk": {"max_penalty": event_penalty, "detail": event_note},
-        "market_regime": regime_box or None,
-        "signal": signal,
+        **summary,
+        'as_of': meta.get('as_of'), 'intraday_bar': meta.get('intraday_bar'),
+        'industry': meta.get('industry'), 'calibration': calibration, 'factor_scores': scores,
+        'capital_flow': meta['capital_flow'], 'pc_ratio': meta.get('pc_ratio'),
+        'volatility': meta['volatility'], 'volatility_score': meta['volatility']['score'],
+        'data_quality': _quality(summary, meta, include_regime), 'event_risk_score': risk_score,
+        'event_risk': {'score': risk_score, 'max_penalty': event_penalty, 'detail': event_note,
+                       'earnings_penalty': meta.get('earnings_penalty'), 'regime_penalty': meta.get('regime_penalty'),
+                       'regime_enabled': include_regime, 'factors': risk_factors},
+        'market_regime': regime_box or None,
         "bull_factors": bulls,
         "bear_factors": bears,
         "disclaimer": "数据聚合参考,非投资建议。权重为设计选择,请结合自身判断。",
     }
 
+    observed = common.market_now(symbol)
+    result.update(record_status='disabled', observed_at=observed.isoformat())
+    if record:
+        if started.date() != observed.date() or not signal_history.closed(symbol, started):
+            result['record_status'] = 'outside_close'
+        else:
+            try:
+                result['record_status'] = signal_history.record(result, observed)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                result.update(record_status='error', record_error=str(exc)[:100])
     if quiet:
         return result
     if output_json:
@@ -381,8 +419,15 @@ def analyze(symbol: str, output_json: bool = False, include_regime: bool = True,
     print(f"{'='*56}")
     print(f"  {symbol} 买卖决策仪表盘  现价 {price}{price_source_note(symbol)}  {result['generated_at']}")
     print(f"{'='*56}")
-    print(f"\n  综合信号: {signal}  (综合分 {composite}/100)\n")
-    print(f"方向评分覆盖权重 {total_w:g}/{applicable_weight}（至少 {MIN_COVERAGE_WEIGHT}，须含技术面）")
+    print(f"  综合信号 {result['signal']}  综合分 {result['composite_score']}  方向分 {result['directional_score']}")
+    print(f"  波动率相对定价 {result['volatility_score']}  事件风险 {risk_score}  数据覆盖 {result['coverage_pct']}%")
+    print(f"方向评分覆盖权重 {result['coverage_weight']}/{result['applicable_weight']}（至少 {MIN_COVERAGE_WEIGHT}，须含技术面）")
+    if result['data_quality']['warnings']:
+        print('  数据提示 ' + '，'.join(result['data_quality']['warnings']))
+    if model:
+        print('  方向权重', calibration['source'], '持有期', model['horizon'], '生效日', model['valid_from'])
+    if record:
+        print('  收盘快照', result['record_status'], result.get('record_error', ''))
     print("方向评分:")
     for name, d in dim_out.items():
         sc = f"{d['score']:.0f}/100" if d["score"] is not None else "N/A"
@@ -401,14 +446,17 @@ def analyze(symbol: str, output_json: bool = False, include_regime: bool = True,
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="买卖决策仪表盘(六维聚合)")
+    parser = argparse.ArgumentParser(description='买卖决策仪表盘，分别报告方向、波动率相对定价和事件风险')
     parser.add_argument("symbol", help="标的代码,如 AAPL.US / 0700.HK")
     parser.add_argument("--no-regime", action="store_true", dest="no_regime",
                         help="跳过大盘环境与 3 星宏观催化评估(加速)")
+    parser.add_argument('--record', action='store_true', help='仅当交易日收盘后记录当日信号快照和资金比例')
+    parser.add_argument('--model', help='回测导出的权重 JSON，缺省使用默认权重')
     parser.add_argument("--json", action="store_true", dest="output_json", help="输出 JSON 格式")
     args = parser.parse_args()
     try:
-        analyze(args.symbol, output_json=args.output_json, include_regime=not args.no_regime)
+        analyze(args.symbol, output_json=args.output_json, include_regime=not args.no_regime, record=args.record,
+                model=signal_model.load_model(args.model) if args.model else None)
     except Exception as e:
         print_error("买卖仪表盘", str(e))
         sys.exit(1)

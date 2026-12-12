@@ -158,7 +158,11 @@ def _score_position(ind: dict) -> tuple[float, list[str]]:
 
 def score(symbol: str, count: int = 300, output_json: bool = False,
           quiet: bool = False) -> dict:
-    ind = compute_all(symbol, count=count)
+    return score_indicators(symbol, compute_all(symbol, count=count), output_json=output_json, quiet=quiet)
+
+
+def score_indicators(symbol: str, ind: dict, *, output_json: bool = False, quiet: bool = True) -> dict:
+    """按给定时点指标打分，回测不查询行情或当前市场状态。"""
     if ind.get('latest_bar_valid') is False:
         raise ValueError('最新日 K 无效，暂停技术面评分')
     if ind["bars"] < 60:

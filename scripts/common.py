@@ -1400,6 +1400,9 @@ def us_market_holiday(d: date) -> bool:
     耶稣受难日(Good Friday)、阵亡将士纪念日、六月节(2022+)、独立日、劳动节、
     感恩节、圣诞节。交易所临时哀悼/紧急休市仍以日历为准。
     """
+    # NYSE 和 Nasdaq 确认 2025-01-09 为全国哀悼日，全日休市。
+    if d == date(2025, 1, 9):
+        return True
     y = d.year
     holidays: set[date] = set()
     # 元旦: 周六不往前挪到上年 12-31 (NYSE Rule 7.2)

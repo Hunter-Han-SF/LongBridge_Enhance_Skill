@@ -112,7 +112,11 @@ def _full_year(rows: list, symbol: str, received: int) -> bool:
 
 def compute_all(symbol: str, count: int = 300) -> dict:
     """拉取前复权 K 线并计算全套指标。返回结构化 dict(供其他脚本复用)。"""
-    klines = get_kline_adjusted(symbol, count=count)
+    return compute_from_bars(symbol, get_kline_adjusted(symbol, count=count))
+
+
+def compute_from_bars(symbol: str, klines: list[dict], *, closed: bool = False) -> dict:
+    """实时分析和历史回放共享。回放调用方须只传截至信号日已收盘的 K 线。"""
     rows, quality = _daily_rows(klines, symbol)
     if not quality['latest_bar_valid']:
         unavailable = dict.fromkeys(('high', 'low', 'position', 'near_high', 'near_low'))
@@ -130,7 +134,7 @@ def compute_all(symbol: str, count: int = 300) -> dict:
     # 当日未收盘的 bar:价格照用(盘中值),成交量未定 —— 半天的量拿去算量比会一律
     # 判成「缩量」(2026-11-24 实测 09:30 ET 刚开盘时量比 0.07)。量比因此不可得;
     # 依赖成交量存量的 OBV / MFI 改按已收盘的 K 线算(截至上一根收盘)。
-    intraday = kline_last_bar_in_progress(klines, symbol)
+    intraday = not closed and kline_last_bar_in_progress(klines, symbol)
     if intraday:
         vols[-1] = None
     used = len(closes) - 1 if intraday else len(closes)
