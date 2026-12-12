@@ -21,8 +21,14 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import date, datetime, time as dt_time, timedelta, timezone
-from typing import Any, Iterable
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dt_time
+from typing import Any
+
+try:
+    from datetime import UTC
+except ImportError:  # Python 3.8–3.10
+    UTC = timezone(timedelta(0))
 
 # ---------------------------------------------------------------------------
 # 输出编码防护(Windows)
@@ -34,7 +40,9 @@ from typing import Any, Iterable
 # WriteConsoleW,不受影响。
 for _stream in (sys.stdout, sys.stderr):
     try:
-        _stream.reconfigure(encoding="utf-8")
+        reconfigure = getattr(_stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
     except (AttributeError, ValueError, OSError):
         pass  # 流已被替换/关闭等非常规场景,静默跳过
 
@@ -116,7 +124,7 @@ _CACHE_LOCK = threading.Lock()
 _CLI_CACHE: dict[tuple, tuple[float, Any]] = {}
 _KLINE_CACHE: dict[tuple, tuple[float, int, list]] = {}
 _CACHEABLE_CMDS = frozenset({
-    "quote", "kline", "option", "static", "valuation", "institution-rating",
+    "quote", "kline", "option", "calc-index", "static", "valuation", "institution-rating",
     "forecast-eps", "financial-report", "dividend", "finance-calendar",
     "market-temp", "rank", "industry-rank", "industry-peers",
     "industry-valuation", "short-trades", "short-positions", "capital",
@@ -283,10 +291,13 @@ def run_cli(
                     "  longbridge auth login"
                 )
             last_err = f"CLI 退出码 {proc.returncode}: {stderr.strip() or stdout.strip()}"
-            # 限频类错误退避重试
-            if "rate" in (stdout + stderr).lower() or "429" in (stdout + stderr):
-                time.sleep(1.0 * (attempt + 1))
-                continue
+            # 限频提示只看错误文本和明确的状态码，避免报价字段 change_rate 或数值 429 触发重试。
+            error_text = stderr.strip() or ('' if stdout.lstrip().startswith('[') else stdout)
+            if re.search(r'\brate[ _-]?limit(?:ed|ing)?\b|too many requests|\b429\b|限频', error_text, re.I):
+                if attempt < retries:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise LongbridgeCliError(last_err)
             if allow_partial and fmt == "json" and stdout.strip():
                 cand = stdout.strip()
                 for idx, ch in enumerate(cand):
@@ -309,7 +320,7 @@ def run_cli(
             return None
         try:
             return _store_cache(json.loads(stripped))
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
             # 有时 CLI 会把非 JSON 内容(进度条/警告)混在前面,尝试提取首个 JSON 结构
             for i, ch in enumerate(stripped):
                 if ch in "[{":
@@ -322,8 +333,8 @@ def run_cli(
                 raise LongbridgeCliError(
                     "Longbridge token 失效或未登录。请运行:\n"
                     "  longbridge auth login"
-                )
-            raise LongbridgeCliError(f"JSON 解析失败。stdout 前 200 字: {stripped[:200]!r}")
+                ) from None
+            raise LongbridgeCliError(f"JSON 解析失败。stdout 前 200 字: {stripped[:200]!r}") from exc
 
     raise LongbridgeCliError(f"重试 {retries} 次后仍失败: {last_err}")
 
@@ -370,9 +381,8 @@ def check_env(force: bool = False) -> dict[str, Any]:
     Returns:
         {"cli": "...", "version": "...", "auth": "valid"/"invalid", "ok": bool}
     """
-    if not force and os.path.isfile(_ENV_CACHE):
-        if time.time() - os.path.getmtime(_ENV_CACHE) < _ENV_TTL:
-            return {"cached": True, "ok": True}
+    if not force and os.path.isfile(_ENV_CACHE) and time.time() - os.path.getmtime(_ENV_CACHE) < _ENV_TTL:
+        return {"cached": True, "ok": True}
 
     result: dict[str, Any] = {"ok": False}
     try:
@@ -444,31 +454,31 @@ def to_int(v: Any, default: int | None = None) -> int | None:
     return int(f)
 
 
-_NUMERIC_FIELDS = set("""
-actual actual_value added ahpremium_rate amount apreclose aprice assets aum_usd
-avgprice balance bps buy buy_amount capital_ratio chg count currency_rate
-current_amount current_index delta_pct delta_usd div_yld employees eps estimate
-fall_num finance_fee_rate flat_num forecast_value high hpreclose hprice implied_vol
-importance inflow ipo_max_purchase issue_price last last_done leading_chg
-leading_last_done level leverage_ratio limit low market_value marketcap median
-net_margin neutral neutral_amount pb pbmrq pe percent percent_of_shares pettm
-position position_ratio preclose prev_close prev_shares prev_value_usd prevchg
-prevclose previous_value price price_close ps rank rank_index rank_total ranking
-rise_num roa roe salesgrowthyoy sell sell_amount shares shares_after shares_changed
-stock_num subscribe_value total_amount trades_count value value_usd volume
-weight_pct yoy open close turnover large medium small rate total net
-strike call_iv put_iv call_last put_last call_vol put_vol call_oi put_oi oi iv
-delta gamma theta vega rho call_gamma put_gamma call_delta put_delta
-total_call_volume total_put_volume total_volume total_call_open_interest
-total_put_open_interest total_open_interest put_call_volume_ratio
-put_call_open_interest_ratio nus_amount ny_amount current_shares_short days_to_cover
-change_percentage change emotion strong over under hold no_opinion total_shares
-circulating_shares order_num volume_rate five_day_chg highest_price lowest_price
-forecast_eps_mean forecast_eps_highest forecast_eps_lowest forecast_eps_median
-institution_up institution_down institution_total sales sales_ps net_income
-liabilities leverage liabilities_assets dps div_payout_ratio five_y_avg_dps
-ratio chg_1 chg_5 chg_20 chg_60 one_lot_success win_qty
-""".split())
+_NUMERIC_FIELDS = {
+    'actual', 'actual_value', 'added', 'ahpremium_rate', 'amount', 'apreclose', 'aprice', 'assets', 'aum_usd',
+    'avgprice', 'balance', 'bps', 'buy', 'buy_amount', 'capital_ratio', 'chg', 'count', 'currency_rate',
+    'current_amount', 'current_index', 'delta_pct', 'delta_usd', 'div_yld', 'employees', 'eps', 'estimate',
+    'fall_num', 'finance_fee_rate', 'flat_num', 'forecast_value', 'high', 'hpreclose', 'hprice', 'implied_vol',
+    'importance', 'inflow', 'ipo_max_purchase', 'issue_price', 'last', 'last_done', 'leading_chg',
+    'leading_last_done', 'level', 'leverage_ratio', 'limit', 'low', 'market_value', 'marketcap', 'median',
+    'net_margin', 'neutral', 'neutral_amount', 'pb', 'pbmrq', 'pe', 'percent', 'percent_of_shares', 'pettm',
+    'position', 'position_ratio', 'preclose', 'prev_close', 'prev_shares', 'prev_value_usd', 'prevchg',
+    'prevclose', 'previous_value', 'price', 'price_close', 'ps', 'rank', 'rank_index', 'rank_total', 'ranking',
+    'rise_num', 'roa', 'roe', 'salesgrowthyoy', 'sell', 'sell_amount', 'shares', 'shares_after', 'shares_changed',
+    'stock_num', 'subscribe_value', 'total_amount', 'trades_count', 'value', 'value_usd', 'volume',
+    'weight_pct', 'yoy', 'open', 'close', 'turnover', 'large', 'medium', 'small', 'rate', 'total', 'net',
+    'strike', 'call_iv', 'put_iv', 'call_last', 'put_last', 'call_vol', 'put_vol', 'call_oi', 'put_oi', 'oi', 'iv',
+    'delta', 'gamma', 'theta', 'vega', 'rho', 'call_gamma', 'put_gamma', 'call_delta', 'put_delta',
+    'total_call_volume', 'total_put_volume', 'total_volume', 'total_call_open_interest',
+    'total_put_open_interest', 'total_open_interest', 'put_call_volume_ratio',
+    'put_call_open_interest_ratio', 'nus_amount', 'ny_amount', 'current_shares_short', 'days_to_cover',
+    'change_percentage', 'change', 'emotion', 'strong', 'over', 'under', 'hold', 'no_opinion', 'total_shares',
+    'circulating_shares', 'order_num', 'volume_rate', 'five_day_chg', 'highest_price', 'lowest_price',
+    'forecast_eps_mean', 'forecast_eps_highest', 'forecast_eps_lowest', 'forecast_eps_median',
+    'institution_up', 'institution_down', 'institution_total', 'sales', 'sales_ps', 'net_income',
+    'liabilities', 'leverage', 'liabilities_assets', 'dps', 'div_payout_ratio', 'five_y_avg_dps',
+    'ratio', 'chg_1', 'chg_5', 'chg_20', 'chg_60', 'one_lot_success', 'win_qty',
+}
 
 
 def normalize_records(data: Any) -> list[dict]:
@@ -675,7 +685,9 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
             drift = abs(math.log(iv / reference)) if reference else 0.0
             sides = sum(usable(row, d) for d in ("call", "put"))
             call_iv, put_iv = _chain_side(row, "call")[1], _chain_side(row, "put")[1]
-            parity = 0 if sides == 2 and abs(call_iv - put_iv) <= 0.05 else 1
+            comparable = (call_iv is not None and call_iv > 0 and put_iv is not None and put_iv > 0
+                          and abs(call_iv - put_iv) <= 0.05)
+            parity = 0 if comparable else 1
             candidates.append(((drift, -sides, parity, i), last, iv))
         best = min(candidates) if candidates else None
         return (best[1], best[2]) if best else None
@@ -708,8 +720,8 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
 def get_option_chain(underlying: str, expiry: str) -> list[dict]:
     """返回某到期日的期权链(normalize 后,含 strike/call_iv/put_iv 等)。
 
-    注意:Longbridge CLI 的 chain 不返回 OCC 代码(call_symbol/put_symbol),
-    仅返回价格/IV/成交量。需要 OCC 代码时用 build_occ_code() 构造。
+    注意:不同到期日返回字段可能不同。部分链只提供行权价和合约代码，
+    价格、IV、成交量需检查实际返回值。
     同一行权价若返回多行(实测存在,且行序不稳定),已在此合并为一行,
     见 _merge_chain_duplicates;调用方按行权价取值即可,无需自行去重。
     """
@@ -729,14 +741,39 @@ def get_option_volume_daily(underlying: str, count: int = 20) -> list[dict]:
     return normalize_records(data.get("stats", []))
 
 
+def nonnegative_count(value: Any) -> int | None:
+    """张数或股数。保留真实零值，拒绝缺失、负数及非整数。"""
+    number = to_float(value)
+    return int(number) if number is not None and number >= 0 and number.is_integer() else None
+
+
+def option_volume_weights(chain: list[dict]) -> list[tuple[float, int, int]]:
+    """成交量代理要求每档标准合约两侧张数完整，零成交档仍是候选结算价。"""
+    weights = []
+    for row in chain:
+        if row.get('standard') is False:
+            continue
+        strike = to_float(row.get('strike'))
+        if strike is None or strike <= 0:
+            continue
+        calls = nonnegative_count(row.get('call_vol'))
+        puts = nonnegative_count(row.get('put_vol'))
+        if calls is None or puts is None:
+            raise ValueError(f'行权价 {strike:g} 的 Call/Put 成交量不完整，无法按成交量加权')
+        weights.append((strike, calls, puts))
+    if not any(calls or puts for _, calls, puts in weights):
+        raise ValueError('标准合约无有效成交量，无法按成交量加权')
+    return weights
+
+
 def get_option_volume_realtime(underlying: str) -> dict:
     """返回实时 Call/Put 成交量快照 {call_volume, put_volume, pc_ratio}。"""
     data = run_cli("option", "volume", underlying)
     if is_empty(data) or not isinstance(data, dict):
         return {}
-    c = to_float(data.get("c"), 0) or 0
-    p = to_float(data.get("p"), 0) or 0
-    pc = (p / c) if c > 0 else None
+    c = nonnegative_count(data.get("c"))
+    p = nonnegative_count(data.get("p"))
+    pc = p / c if c and p is not None else None
     return {"call_volume": c, "put_volume": p, "pc_ratio": pc}
 
 
@@ -840,8 +877,8 @@ def _parse_utc(value: Any) -> datetime | None:
     except (TypeError, ValueError, AttributeError):
         return None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
 
 
 # quote 里延长时段的三个块:盘前(04:00-09:30 ET)、盘后(16:00-20:00 ET)、夜盘(20:00-04:00 ET)
@@ -964,7 +1001,7 @@ def _regular_session_state(market: str, now: datetime, extended: list[dict]) -> 
     today_close = _us_close_time(today)
     in_session = (now.weekday() < 5 and not us_market_holiday(today)
                   and _ET_OPEN <= now.time() < today_close)
-    now_utc = now.astimezone(timezone.utc)
+    now_utc = now.astimezone(UTC)
     for item in extended:
         stamp = item["time"].astimezone(now.tzinfo)
         # 半日市 13:00 收盘后当天就会出现盘后报价 → 常规时段已结束
@@ -974,7 +1011,7 @@ def _regular_session_state(market: str, now: datetime, extended: list[dict]) -> 
     d = today
     while True:
         close_t = _us_close_time(d)
-        probe = datetime(d.year, d.month, d.day, 20, tzinfo=timezone.utc)
+        probe = datetime(d.year, d.month, d.day, 20, tzinfo=UTC)
         close = datetime(d.year, d.month, d.day, close_t.hour, close_t.minute,
                          tzinfo=_market_tz("US", probe))
         if close <= now and d.weekday() < 5 and not us_market_holiday(d):
@@ -999,7 +1036,7 @@ def latest_underlying_price(quote: dict | None, now: datetime | None = None) -> 
     in_session, last_close = _regular_session_state(market, current, extended)
     chosen = None
     if not in_session and last_close is not None:
-        now_utc = current.astimezone(timezone.utc)
+        now_utc = current.astimezone(UTC)
         for item in extended:
             if last_close < item["time"] <= now_utc + _CLOCK_SKEW:
                 chosen = item
@@ -1172,9 +1209,9 @@ def bs_greeks(S: float, K: float, T: float, r: float, sigma: float, cp: str = "C
         return {"delta": delta, "gamma": 0.0, "theta": 0.0, "vega": 0.0, "rho": 0.0}
     if sigma == 0 or S == 0 or K == 0:
         discounted_k = K * math.exp(-r * T)
-        if S == discounted_k:
+        if discounted_k == S:
             raise ValueError("Greeks are undefined at the deterministic payoff kink")
-        call_delta = 1.0 if S > discounted_k else 0.0
+        call_delta = 1.0 if discounted_k < S else 0.0
         delta = call_delta if cp == "C" else call_delta - 1.0
         # Away from the deterministic kink gamma and vega tend to zero.
         return {"delta": delta, "gamma": 0.0, "vega": 0.0,
@@ -1218,20 +1255,20 @@ def _market_tz(symbol_or_market: str, instant: datetime):
         # US DST rules since 2007; transition instants are in UTC, not local.
         year = instant.year
         if year < 2007:
-            raise ValueError("Historical US timezone requires an IANA timezone database")
+            raise ValueError("Historical US timezone requires an IANA timezone database") from None
         march = 1 + (6 - datetime(year, 3, 1).weekday()) % 7 + 7
         november = 1 + (6 - datetime(year, 11, 1).weekday()) % 7
-        start = datetime(year, 3, march, 7, tzinfo=timezone.utc)
-        end = datetime(year, 11, november, 6, tzinfo=timezone.utc)
+        start = datetime(year, 3, march, 7, tzinfo=UTC)
+        end = datetime(year, 11, november, 6, tzinfo=UTC)
         return timezone(timedelta(hours=-4 if start <= instant < end else -5))
 
 
 def market_now(symbol_or_market: str = "US", now: datetime | None = None) -> datetime:
     """Market-local aware time; supplied naive datetimes mean market wall time."""
     if now is not None and now.tzinfo is None:
-        probe = now.replace(tzinfo=timezone.utc)
+        probe = now.replace(tzinfo=UTC)
         return now.replace(tzinfo=_market_tz(symbol_or_market, probe))
-    instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    instant = (now or datetime.now(UTC)).astimezone(UTC)
     return instant.astimezone(_market_tz(symbol_or_market, instant))
 
 
@@ -1248,9 +1285,9 @@ def _us_easter(year: int) -> date:
     g = (b - f + 1) // 3
     h = (19 * a + b - d_ - g + 15) % 30
     i, k = divmod(c, 4)
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month, day = divmod(h + l - 7 * m + 114, 31)
+    weekday_offset = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * weekday_offset) // 451
+    month, day = divmod(h + weekday_offset - 7 * m + 114, 31)
     return date(year, month, day + 1)
 
 
@@ -1309,9 +1346,7 @@ def us_early_close(d: date) -> bool:
         return True
     if d.month == 12 and d.day == 24 and d.weekday() < 4:
         return True
-    if d.month == 7 and d.day == 3 and d.weekday() < 4:
-        return True
-    return False
+    return d.month == 7 and d.day == 3 and d.weekday() < 4
 
 
 def days_to_years(expiry: str, today: str | None = None, *, now: datetime | None = None) -> float:
@@ -1324,13 +1359,13 @@ def days_to_years(expiry: str, today: str | None = None, *, now: datetime | None
     e = datetime.strptime(expiry, "%Y-%m-%d")
     if today is not None:
         return max((e - datetime.strptime(today, "%Y-%m-%d")).days, 0) / 365.0
-    probe = e.replace(hour=20, tzinfo=timezone.utc)
+    probe = e.replace(hour=20, tzinfo=UTC)
     close_hour = 13 if us_early_close(e.date()) else 16
     close = e.replace(hour=close_hour, tzinfo=_market_tz("US", probe))
     current = now if now is not None else market_now("US")
     if current.tzinfo is None:
         current = market_now("US", now=current)
-    remaining = (close.astimezone(timezone.utc) - current.astimezone(timezone.utc)).total_seconds()
+    remaining = (close.astimezone(UTC) - current.astimezone(UTC)).total_seconds()
     return max(remaining, 0) / (365 * 86400)
 
 
@@ -1480,13 +1515,14 @@ def get_capital_flow_snapshot(symbol: str) -> dict:
     cap_out = data.get("capital_out", {}) or {}
     scale, configured, _ = _capital_settings()
     def _conv(d: dict) -> dict:
-        return {k: to_float(d.get(k)) * scale if to_float(d.get(k)) is not None else None
+        return {k: value * scale if (value := to_float(d.get(k))) is not None else None
                 for k in ("large", "medium", "small")}
     cap_in_c, cap_out_c = _conv(cap_in), _conv(cap_out)
     net = {k: cap_in_c[k] - cap_out_c[k]
            if cap_in_c[k] is not None and cap_out_c[k] is not None else None
            for k in ("large", "medium", "small")}
-    net["total"] = sum(net.values()) if all(v is not None for v in net.values()) else None
+    amounts = [v for v in net.values() if v is not None]
+    net["total"] = sum(amounts) if len(amounts) == len(net) else None
     return {
         "symbol": data.get("symbol", symbol),
         "timestamp": data.get("timestamp"),
@@ -1518,7 +1554,7 @@ def _capital_observation_time(row: dict) -> tuple[str, float] | None:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if moment.tzinfo is not None:
             return ("instant", moment.timestamp())
-        return ("local", moment.replace(tzinfo=timezone.utc).timestamp())
+        return ("local", moment.replace(tzinfo=UTC).timestamp())
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -1982,7 +2018,7 @@ def bar_market_date(value: Any, symbol: str = "US") -> date | None:
             ts /= 1000
         if abs(ts) < 1e8:
             return None
-        return market_date(symbol, datetime.fromtimestamp(ts, timezone.utc))
+        return market_date(symbol, datetime.fromtimestamp(ts, UTC))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
@@ -2033,12 +2069,7 @@ def kline_last_bar_in_progress(bars: list[dict] | None, symbol: str = "US",
 # 实测(2026-08,CLI 0.26.0):calc-index 支持按单个期权合约查询 oi/iv/delta/gamma/
 # theta/vega/rho/strike/exp/last_done,支持一次传多个合约(不存在的静默跳过)。
 # 这是 chain 之外唯一的按行权价 OI 数据源,Wall/GEX/MaxPain/P-C OI 比率据此升级为真 OI 口径。
-# ⚠️ 实测(2026-11-10,CLI 0.26.0):该端点 theta 为死值——跨标的/到期日恒返回
-# -0.000/-0.001,同一链上不随行权价变化(真实 theta 量级 ~0.1-0.4/日;delta/gamma/
-# vega/rho 均正常)。消费方必须把 theta==0/None 视为无数据:需要 theta 时用本地
-# BS 补算(见 get_option_quote 的 theta_source 标注),勿直接采信服务端值。
-
-_LBR_OPTION_CACHE: dict[str, dict] = {}
+# 旧版 CLI 曾返回接近零的固定 theta。保留原始值，由 get_option_quote 判别并标记来源。
 
 
 def build_lbr_option_symbol(ticker: str, expiry: str, strike: float, option_type: str) -> str:
@@ -2065,24 +2096,19 @@ def get_option_contract_metrics(
     Args:
         contracts: build_lbr_option_symbol 构造的合约代码列表
         batch_size: 每次 calc-index 调用携带的合约数(实测多合约单调用可行)
-        use_cache: 同进程内相同合约复用结果(进程级缓存)
+        use_cache: 复用相同合约批次、相同字段的 CLI 缓存，受 LBR_CACHE_TTL 控制。
 
     Returns:
         {合约代码: {oi:int, iv:小数, delta, gamma, theta, vega, rho, strike, exp, last_done}}
         无数据的合约不在返回 dict 中。iv 已从 "22.40%" 归一化为 0.224。
-        ⚠️ theta 字段服务端为死值(恒≈0,见模块注释),本函数忠实透传、不做修补;
-        需要 theta 的调用方应自行用 BS 补算并标注来源。
+        theta 按服务端原值透传，补算逻辑见 get_option_quote。
     """
     out: dict[str, dict] = {}
-    todo = []
-    for c in contracts:
-        if use_cache and c in _LBR_OPTION_CACHE:
-            out[c] = _LBR_OPTION_CACHE[c]
-        else:
-            todo.append(c)
+    todo = list(dict.fromkeys(contracts))
     for i in range(0, len(todo), batch_size):
         chunk = todo[i:i + batch_size]
-        data = run_cli("calc-index", *chunk, "--fields", fields, allow_partial=len(chunk) > 1)
+        data = run_cli("calc-index", *chunk, "--fields", fields,
+                       allow_partial=len(chunk) > 1, use_cache=use_cache)
         rows = data if isinstance(data, list) else []
         for r in normalize_records(rows):
             sym = r.get("symbol")
@@ -2094,38 +2120,36 @@ def get_option_contract_metrics(
                 f = to_float(iv[:-1] if is_pct else iv)
                 if f is not None:
                     r["iv"] = f / 100 if is_pct else f
-            if use_cache:
-                _LBR_OPTION_CACHE[sym] = r
             out[sym] = r
     return out
 
 
-def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float = 0.25,
-                 max_strikes: int = 60) -> dict:
-    """按行权价拉取整条链的 call/put OI + 原生 Greeks(用于 Wall/GEX/MaxPain/P-C OI)。
+def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float | None = None,
+                 max_strikes: int | None = None) -> dict:
+    """默认覆盖全部标准合约。局部分析可显式限制范围及档数。
 
-    只查询现价 ±near_atm_pct 范围内、离 ATM 最近的 max_strikes 个行权价
-    (控制 calc-index 调用量;限频 10 次/秒,60 档 × 2 边 = 12 次调用)。
-
-    Returns:
-        {oi_mode: bool, strikes: {strike: {call_oi, put_oi, call_iv, put_iv,
-         call_gamma, put_gamma, call_delta, put_delta}},
-         total_call_oi, total_put_oi, pc_oi_ratio, strikes_queried}
-        oi_mode=False 表示拿不到 OI(调用方应回退成交量代理)。
+    仅在所选合约全部返回有效 OI 且有持仓时启用 OI 加权。
+    缺失的单侧值和该侧合计保留为空，避免给出不完整的持仓比。
     """
+    if near_atm_pct is not None and (not math.isfinite(near_atm_pct) or near_atm_pct <= 0):
+        raise ValueError("range 必须为有限正数")
+    if max_strikes is not None and max_strikes <= 0:
+        raise ValueError("max-strikes 必须为正整数")
     chain = get_option_chain(underlying, expiry)
-    price = get_underlying_price(underlying)
     ticker, _ = parse_underlying(underlying)
-    strikes = sorted({to_float(r.get("strike")) for r in chain if to_float(r.get("strike"))})
-    if not strikes:
-        return {"oi_mode": False, "strikes": {}}
+    strikes = sorted({s for r in chain if r.get("standard") is not False
+                      and (s := to_float(r.get("strike"))) is not None and s > 0})
     total_strikes = len(strikes)
-    if price:
-        strikes = [s for s in strikes if abs(s - price) / price <= near_atm_pct]
+    price = None
+    if near_atm_pct is not None or max_strikes is not None:
+        price = get_underlying_price(underlying)
+        if not price or price <= 0:
+            raise ValueError("局部 OI 分析需要有效现价")
+        if near_atm_pct is not None:
+            strikes = [s for s in strikes if abs(s - price) / price <= near_atm_pct]
     in_range_strikes = len(strikes)
-    if len(strikes) > max_strikes:
-        strikes = sorted(strikes, key=lambda s: abs(s - (price or strikes[0])))[:max_strikes]
-        strikes.sort()
+    if max_strikes is not None and price and len(strikes) > max_strikes:
+        strikes = sorted(sorted(strikes, key=lambda s: abs(s - price))[:max_strikes])
 
     contracts = []
     for s in strikes:
@@ -2134,31 +2158,39 @@ def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float = 0.25,
     metrics = get_option_contract_metrics(contracts, fields="oi,iv,delta,gamma")
 
     strike_map: dict[float, dict] = {}
-    total_c = total_p = 0
+    calls, puts = [], []
     for s in strikes:
         cm = metrics.get(build_lbr_option_symbol(ticker, expiry, s, "CALL"), {})
         pm = metrics.get(build_lbr_option_symbol(ticker, expiry, s, "PUT"), {})
-        c_oi = to_int(cm.get("oi")) or 0
-        p_oi = to_int(pm.get("oi")) or 0
+        c_oi = nonnegative_count(cm.get("oi"))
+        p_oi = nonnegative_count(pm.get("oi"))
         strike_map[s] = {
             "call_oi": c_oi, "put_oi": p_oi,
             "call_iv": to_float(cm.get("iv")), "put_iv": to_float(pm.get("iv")),
             "call_gamma": to_float(cm.get("gamma")), "put_gamma": to_float(pm.get("gamma")),
             "call_delta": to_float(cm.get("delta")), "put_delta": to_float(pm.get("delta")),
         }
-        total_c += c_oi
-        total_p += p_oi
-    has_oi = any(v["call_oi"] or v["put_oi"] for v in strike_map.values())
+        if c_oi is not None:
+            calls.append(c_oi)
+        if p_oi is not None:
+            puts.append(p_oi)
+    valid = len(calls) + len(puts)
+    total_c = sum(calls) if calls and len(calls) == len(strikes) else None
+    total_p = sum(puts) if puts and len(puts) == len(strikes) else None
     return {
-        "oi_mode": has_oi,
+        "oi_mode": total_c is not None and total_p is not None and total_c + total_p > 0,
         "strikes": strike_map,
         "total_call_oi": total_c,
         "total_put_oi": total_p,
-        "pc_oi_ratio": round(total_p / total_c, 3) if total_c else None,
+        "pc_oi_ratio": round(total_p / total_c, 3) if total_c and total_p is not None else None,
         "strikes_queried": len(strikes),
         "strikes_in_range": in_range_strikes,
         "strikes_total": total_strikes,
-        "truncated": in_range_strikes > len(strikes),
+        "truncated": total_strikes > len(strikes),
+        "strike_range": [strikes[0], strikes[-1]] if strikes else None,
+        "oi_contracts_valid": valid,
+        "oi_contracts_missing": len(contracts) - valid,
+        "oi_coverage_pct": round(50 * valid / total_strikes, 2) if total_strikes else None,
     }
 
 
@@ -2416,8 +2448,11 @@ def run_quant_script(
         args += ["--script", script]
         return run_cli(*args, fmt="raw" if raw else "json")
     if script_file:
-        with open(script_file, "r", encoding="utf-8") as f:
-            content = f.read()
+        try:
+            with open(script_file, encoding="utf-8") as f:
+                content = f.read()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"无法读取指标脚本 {script_file}，{exc}") from exc
         args += ["--script", content]
         return run_cli(*args, fmt="raw" if raw else "json")
     raise ValueError("必须提供 script 或 script_file")
@@ -2615,9 +2650,9 @@ def get_investor_rankings() -> list[dict]:
     if not isinstance(data, list):
         return []
     rows = normalize_records(data)
-    for raw, r in zip(data, rows):
-        if isinstance(raw, dict) and raw.get("cik") is not None:
-            r["cik"] = str(raw["cik"])
+    for row in rows:
+        if row.get('cik') is not None:
+            row['cik'] = str(row['cik'])
     return rows
 
 
@@ -2762,9 +2797,7 @@ def is_equity_symbol(symbol: Any, asset_type: Any = None) -> bool:
     if _OPTION_SYM_RE.match(s):
         return False
     ticker, mkt = parse_underlying(s)
-    if mkt == "HK" and ticker.isdigit() and len(ticker) == 5 and ticker[0] in ("1", "2", "5", "6"):
-        return False
-    return True
+    return not (mkt == 'HK' and ticker.isdigit() and len(ticker) == 5 and ticker[0] in ('1', '2', '5', '6'))
 
 
 def get_watchlist_groups(group: str | None = None, market: str | None = None) -> list[dict]:
@@ -2785,9 +2818,8 @@ def get_watchlist_groups(group: str | None = None, market: str | None = None) ->
             continue
         gid = str(g.get("id") or "").strip()
         gname = str(g.get("name") or "").strip()
-        if grp_filter:
-            if grp_filter != gid and grp_filter.lower() not in gname.lower():
-                continue
+        if grp_filter and grp_filter != gid and grp_filter.lower() not in gname.lower():
+            continue
         secs = []
         for s in normalize_records(g.get("securities") or []):
             sym = str(s.get("symbol") or "").strip()
@@ -2828,18 +2860,13 @@ def get_account_assets(currency: str = "USD") -> dict:
     data = run_cli("assets", "--currency", ccy)
     if is_empty(data):
         return {}
-    entry = None
-    if isinstance(data, list):
-        rows = [r for r in data if isinstance(r, dict)]
-        entry = next((r for r in rows if str(r.get("currency") or "").upper() == ccy), None)
-        if entry is None and rows:
-            entry = rows[0]
-    elif isinstance(data, dict):
-        entry = data
-    if not isinstance(entry, dict):
+    rows = data if isinstance(data, list) else [data]
+    entry = next((r for r in rows if isinstance(r, dict)
+                  and str(r.get("currency") or "").strip().upper() == ccy), None)
+    if entry is None:
         return {}
     return {
-        "currency": str(entry.get("currency") or ccy).upper(),
+        "currency": ccy,
         "net_assets": to_float(entry.get("net_assets")),
         "total_cash": to_float(entry.get("total_cash")),
         "buy_power": to_float(entry.get("buy_power")),

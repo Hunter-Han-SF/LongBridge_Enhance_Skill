@@ -17,11 +17,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import contextlib
-import io
 import os
 import sys
 from datetime import datetime
+from functools import partial
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (
@@ -36,7 +35,19 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import common  # noqa: E402
+from analyze_buy_sell import analyze as dashboard_analyze  # noqa: E402
+from calc_technical_score import score as tech_score  # noqa: E402
+from check_entry_rules import (  # noqa: E402
+    MARKET_CURRENCY,
+    _auto_d6,
+    _auto_d11,
+    _closed_dates,
+    _resolve_sizing_for_symbol,
+    build_features,
+    check_rules,
+    unavailable_sizing,
+    validate_sizing_inputs,
+)
 from common import (  # noqa: E402
     get_account_assets,
     get_batch_quotes,
@@ -48,7 +59,6 @@ from common import (  # noqa: E402
     is_equity_symbol,
     kline_last_bar_in_progress,
     latest_underlying_price,
-    market_date,
     market_now,
     parse_underlying,
     print_display_table,
@@ -56,19 +66,7 @@ from common import (  # noqa: E402
     print_json,
     to_float,
 )
-from analyze_buy_sell import analyze as dashboard_analyze  # noqa: E402
-from calc_technical_score import score as tech_score  # noqa: E402
-from check_entry_rules import (  # noqa: E402
-    _auto_d11,
-    _auto_d6,
-    _closed_dates,
-    build_features,
-    calc_position_sizing,
-    check_rules,
-)
 from get_market_regime import assess_market_regime  # noqa: E402
-
-_MARKET_CCY = {"US": "USD", "HK": "HKD", "CN": "CNY", "SH": "CNY", "SZ": "CNY", "SG": "SGD"}
 
 
 def _nearest_earnings_days(symbol: str, market: str, today) -> int | None:
@@ -108,7 +106,7 @@ def _resolve_universe(
         if not s or not is_equity_symbol(s):
             return
         smkt = parse_underlying(s)[1]
-        if mkt != "ALL" and smkt != mkt:
+        if mkt != "ALL" and smkt != mkt and not (mkt == 'CN' and smkt in ('SH', 'SZ')):
             return
         if s in seen:
             return
@@ -125,7 +123,7 @@ def _resolve_universe(
         _add(raw, source="cli")
 
     if use_positions:
-        for p in get_stock_positions(market=mkt):
+        for p in get_stock_positions(market='ALL' if mkt == 'CN' else mkt):
             _add(
                 p.get("symbol", ""),
                 name=str(p.get("name") or ""),
@@ -136,7 +134,7 @@ def _resolve_universe(
 
     auto_wl = use_watchlist or bool(group) or (not symbols and not use_positions)
     if auto_wl:
-        for g in get_watchlist_groups(group=group, market=mkt):
+        for g in get_watchlist_groups(group=group, market='ALL' if mkt == 'CN' else mkt):
             gname = str(g.get("name") or "自选")
             for sec in g.get("securities") or []:
                 _add(
@@ -157,6 +155,8 @@ def _scan_one_symbol(
     mode: str,
     include_regime: bool,
     capital: float | None,
+    mixed_currency: bool,
+    assets_by_currency: dict[str, dict] | None,
     risk_pct: float,
     max_pos_pct: float,
     max_stop_pct: float,
@@ -186,6 +186,7 @@ def _scan_one_symbol(
         if len(bars) < 30:
             raise ValueError(f"有效日K不足30根({len(bars)})")
 
+        latest_valid = bars[-1] is raw_bars[-1]
         intraday = kline_last_bar_in_progress(bars, sym, now)
         eff_bars = bars[:-1] + [dict(bars[-1], volume=None)] if intraday else bars
         f = build_features(eff_bars, sym)
@@ -196,7 +197,7 @@ def _scan_one_symbol(
         opts = {
             "entry_price": ref_px,
             "quote_available": bool(reg_px and reg_px > 0),
-            "latest_bar_valid": True,
+            "latest_bar_valid": latest_valid,
             "intraday_bar": intraday,
             "lookback": lookback,
             "max_stop_pct": max_stop_pct,
@@ -204,7 +205,7 @@ def _scan_one_symbol(
             "closed_dates": closed_by_mkt.get(mkt, set()),
             "market": mkt,
             "now": now,
-            "d6_auto": _auto_d6(sym, f, intraday_bar=True, industry_info=None),
+            "d6_auto": _auto_d6(sym, f, intraday_bar=intraday, industry_info=None) if latest_valid else None,
             "d11_auto": _auto_d11(sym, px_info, f["atr_pct"], earn_days),
         }
         er = check_rules(f, opts)
@@ -221,7 +222,7 @@ def _scan_one_symbol(
         )
 
         tech_sc = tech_label = None
-        if len(bars) >= 60:
+        if latest_valid and len(bars) >= 60:
             try:
                 t_res = tech_score(sym, count=260, quiet=True)
                 tech_sc = t_res.get("technical_score")
@@ -230,23 +231,28 @@ def _scan_one_symbol(
                 tech_sc = None
 
         comp_sc = sig_label = None
-        if mode == "full":
+        if latest_valid and mode == "full":
             try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    d_res = dashboard_analyze(sym, output_json=False, include_regime=include_regime)
+                d_res = dashboard_analyze(sym, include_regime=include_regime, quiet=True)
                 comp_sc = d_res.get("composite_score")
                 sig_label = d_res.get("signal")
             except Exception:
                 comp_sc = None
 
         sizing = None
-        if capital is not None and capital > 0:
-            sizing = calc_position_sizing(
-                ref_px, stop, capital,
-                risk_pct=risk_pct, max_pos_pct=max_pos_pct,
-                currency=_MARKET_CCY.get(mkt, "USD"),
-                ext_price=latest_px if px_src != "regular" else None,
-            )
+        if capital is not None or assets_by_currency is not None:
+            currency = MARKET_CURRENCY.get(mkt)
+            source = 'manual' if capital is not None else 'account_net_assets'
+            if not latest_valid:
+                sizing = unavailable_sizing(currency, source, '最新日 K 不完整，暂停定仓')
+            elif capital is not None and mixed_currency:
+                sizing = unavailable_sizing(currency, source, '手动资金币种不明确，请分币种扫描')
+            else:
+                sizing = _resolve_sizing_for_symbol(
+                    sym, mkt, ref_px, stop, latest_px if px_src != 'regular' else None,
+                    capital, assets_by_currency is not None, risk_pct, max_pos_pct,
+                    account_assets=(assets_by_currency or {}).get(currency or '', {}),
+                )
 
         cost = meta.get("cost_price")
         pl_pct = (
@@ -271,7 +277,10 @@ def _scan_one_symbol(
             "technical_label": tech_label,
             "composite_score": comp_sc,
             "signal": sig_label,
-            "matched": er["matched"],
+            "matched": er["matched"] if latest_valid else [],
+            "latest_bar_valid": latest_valid,
+            "intraday_bar": intraday,
+            "data_quality": er["data_quality"],
             "triggered": er["triggered"],
             "verdict": er["verdict"],
             "stop": round(stop, 2) if stop is not None else None,
@@ -356,6 +365,7 @@ def scan_watchlist(
     include_regime: bool = True,
     output_json: bool = False,
 ) -> dict:
+    validate_sizing_inputs(capital, risk_pct, max_pos_pct)
     universe = _resolve_universe(
         symbols=symbols,
         use_watchlist=use_watchlist,
@@ -381,7 +391,7 @@ def scan_watchlist(
             try:
                 regimes[m] = assess_market_regime(m)
             except Exception:
-                pass
+                regimes[m] = {'regime': 'unknown'}
 
     closed_by_mkt: dict[str, set[str]] = {}
     for m in unique_mkts:
@@ -390,41 +400,32 @@ def scan_watchlist(
         except Exception:
             closed_by_mkt[m] = set()
 
-    eff_cap = capital
-    cap_currency = _MARKET_CCY.get(unique_mkts[0] if unique_mkts else "US", "USD")
-    if eff_cap is None and use_account:
-        try:
-            assets = get_account_assets(cap_currency)
-            eff_cap = to_float(assets.get("net_assets"))
-            if assets.get("currency"):
-                cap_currency = assets["currency"]
-        except Exception:
-            eff_cap = None
+    currencies = {MARKET_CURRENCY.get(m) for m in unique_mkts}
+    cap_currency = next(iter(currencies)) if len(currencies) == 1 else None
+    eff_cap = capital if cap_currency else None
+    assets_by_currency = None
+    if capital is None and use_account:
+        assets_by_currency = {}
+        for ccy in sorted(c for c in currencies if c):
+            try:
+                assets = get_account_assets(ccy)
+            except Exception:
+                assets = {}
+            assets_by_currency[ccy] = assets if assets.get('currency') == ccy else {}
+        if cap_currency:
+            eff_cap = to_float(assets_by_currency[cap_currency].get('net_assets'))
 
+    scan = partial(_scan_one_symbol, quotes=quotes, closed_by_mkt=closed_by_mkt,
+                   mode=mode, include_regime=include_regime, capital=capital,
+                   mixed_currency=len(currencies) > 1, assets_by_currency=assets_by_currency,
+                   risk_pct=risk_pct, max_pos_pct=max_pos_pct,
+                   max_stop_pct=max_stop_pct, lookback=lookback)
     max_w = max(1, min(int(workers or 4), len(universe), 6))
-    results: list[dict] = []
-    if max_w == 1 or len(universe) == 1:
-        for meta in universe:
-            results.append(_scan_one_symbol(
-                meta, quotes=quotes, closed_by_mkt=closed_by_mkt,
-                mode=mode, include_regime=include_regime,
-                capital=eff_cap, risk_pct=risk_pct, max_pos_pct=max_pos_pct,
-                max_stop_pct=max_stop_pct, lookback=lookback,
-            ))
+    if max_w == 1:
+        results = [scan(meta) for meta in universe]
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-            futs = [
-                pool.submit(
-                    _scan_one_symbol, meta,
-                    quotes=quotes, closed_by_mkt=closed_by_mkt,
-                    mode=mode, include_regime=include_regime,
-                    capital=eff_cap, risk_pct=risk_pct, max_pos_pct=max_pos_pct,
-                    max_stop_pct=max_stop_pct, lookback=lookback,
-                )
-                for meta in universe
-            ]
-            for fut in futs:
-                results.append(fut.result())
+            results = list(pool.map(scan, universe))
 
     if only_setups:
         filtered = [r for r in results if r.get("status") == "ok" and r.get("matched")]
@@ -471,7 +472,11 @@ def scan_watchlist(
         return out
 
     rows = []
-    has_sizing = eff_cap is not None
+    has_sizing = capital is not None or use_account
+    for item in sorted_items:
+        sz = item.get('position_sizing') or {}
+        if sz.get('status') == 'unavailable':
+            print(f"  {item['symbol']} 暂停定仓，{sz['reason']}")
     has_pos = any(r.get("unrealized_pl_pct") is not None for r in sorted_items)
     for r in sorted_items:
         if r.get("status") != "ok":
@@ -496,7 +501,7 @@ def scan_watchlist(
             sc_s = f"{sc_s} {r['signal'][:2]}"
         mat_s = ",".join(r["matched"]) or "-"
         tri_s = ",".join(r["triggered"]) or "✅"
-        if r.get("stop") is not None:
+        if r.get("stop") is not None and r.get('stop_dist_pct') is not None:
             rr_s = f"{r['rr']:.1f}:1" if r.get("rr") is not None else "-"
             breach = "⚠️已破!" if r.get("stop_breached_ext") else ""
             stop_s = f"{r['stop']:.2f}(-{r['stop_dist_pct']:.1f}%) {rr_s}{breach}"
@@ -515,7 +520,8 @@ def scan_watchlist(
             "财报": earn_s,
         }
         if has_sizing:
-            row["建议股数"] = f"{r['recommended_shares']}股" if r.get("recommended_shares") is not None else "-"
+            row["建议股数"] = (f"{r['recommended_shares']}股" if r.get('recommended_shares') is not None
+                           and (r.get('position_sizing') or {}).get('status') == 'ok' else '-')
         if has_pos:
             row["持仓浮盈"] = f"{r['unrealized_pl_pct']:+.1f}%" if r.get("unrealized_pl_pct") is not None else "-"
         rows.append(row)
@@ -538,9 +544,10 @@ if __name__ == "__main__":
     parser.add_argument("--positions", action="store_true", help="扫描当前账户正股持仓")
     parser.add_argument("--market", default="US", choices=["US", "HK", "CN", "SG", "ALL"],
                         help="过滤市场(默认 US;ALL 不过滤)")
-    parser.add_argument("--mode", choices=["fast", "full"], default="fast",
-                        help="扫描深度: fast(技术+军规形态,默认) / full(含六维决策仪表盘)")
-    parser.add_argument("--full", action="store_true", help="等价于 --mode full")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--mode", choices=["fast", "full"], default="fast", help="扫描深度")
+    modes.add_argument("--full", action="store_const", dest='mode', const='full', help="等价于 --mode full")
+    modes.add_argument("--fast", action="store_const", dest='mode', const='fast', help="等价于 --mode fast")
     parser.add_argument("--sort", choices=["actionable", "tech", "composite", "change", "rr"],
                         default="actionable", help="排序方式(默认 actionable 买点无阻断优先)")
     parser.add_argument("--only-setups", action="store_true", help="仅显示命中买点结构(B1-B9)的标的")
@@ -562,7 +569,7 @@ if __name__ == "__main__":
             group=args.group,
             use_positions=args.positions,
             market=args.market,
-            mode="full" if args.full else args.mode,
+            mode=args.mode,
             sort_by=args.sort,
             only_setups=args.only_setups,
             limit=args.limit,

@@ -1,0 +1,7 @@
+{
+  "extraPaths": [
+    "scripts", "scripts/calendar", "scripts/decision", "scripts/flow",
+    "scripts/fundamental", "scripts/intraday", "scripts/market", "scripts/quote",
+    "scripts/screener", "scripts/sentiment", "scripts/technical"
+  ]
+}

@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 
-from common import print_error, print_json  # noqa: E402
+from common import print_error, print_json, to_float  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from get_option_quote import get_quote  # noqa: E402
@@ -33,10 +32,13 @@ from get_option_quote import get_quote  # noqa: E402
 
 def _load_legs(source: str) -> list[dict]:
     """从 JSON 字符串或文件路径加载腿列表。"""
-    if os.path.isfile(source):
-        with open(source, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return json.loads(source)
+    try:
+        if os.path.isfile(source):
+            with open(source, encoding="utf-8") as f:
+                return json.load(f)
+        return json.loads(source)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取组合腿 JSON，{exc}") from exc
 
 
 def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
@@ -49,19 +51,18 @@ def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
     detail = []
     totals = {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0, "rho": 0.0}
     sign_map = {"BUY": 1, "SELL": -1}
-    invalid_theta_legs: list[str] = []
+    missing: dict[str, list[str]] = {}
     backfilled_count = 0
 
     for leg in legs:
         ul = leg["underlying"]
         expiry = leg["expiry"]
-        strike = float(leg["strike"])
         ot = str(leg["type"]).upper()
-        action = leg.get("action", "BUY").upper()
-        qty = float(leg.get("quantity", 1))
+        action = str(leg.get('action', 'BUY')).upper()
+        qty = to_float(leg.get("quantity", 1))
         if action not in sign_map:
             raise ValueError("组合腿动作必须为 BUY 或 SELL")
-        if not math.isfinite(qty) or qty <= 0:
+        if qty is None or qty <= 0:
             raise ValueError("组合腿数量必须为有限正数")
         sign = sign_map[action]
 
@@ -78,16 +79,15 @@ def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
                 "gamma": 0.0,
                 "theta": 0.0,
                 "theta_source": "n/a",
-                "vega": 0.0,
+                "vega": 0.0, "rho": 0.0,
             })
             continue
 
-        if ot not in ("C", "CALL", "P", "PUT") or not math.isfinite(strike) or strike <= 0:
+        strike = to_float(leg.get("strike"))
+        if ot not in ("C", "CALL", "P", "PUT") or strike is None or strike <= 0:
             raise ValueError("期权腿需要有效的类型和行权价")
         q = get_quote(ul, expiry, strike, ot, rate=rate, output_json=False, quiet=True)
-        greeks = q["greeks"]
-        if not greeks:
-            raise ValueError(f"无法计算 {ul} {expiry} {strike} {ot} 的 Greeks(可能缺 IV 或到期日已过期)")
+        greeks = q.get('greeks') or {}
 
         leg_label = f"{action} {qty}× {ul} {expiry} {strike} {ot}"
         theta_source = q.get("theta_source")
@@ -95,28 +95,26 @@ def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
         if theta_source == "bs_backfill":
             backfilled_count += 1
 
-        weighted = {k: greeks[k] * sign * qty * 100 for k in totals}
-        for k in totals:
-            if k == "theta" and theta_invalid:
-                continue
-            totals[k] += weighted[k]
-
-        if theta_invalid:
-            invalid_theta_legs.append(leg_label)
-
+        contributions = {}
+        for key in totals:
+            value = to_float(greeks.get(key))
+            if value is None or (key == 'theta' and theta_invalid):
+                missing.setdefault(key, []).append(leg_label)
+                contributions[key] = None
+            else:
+                weighted_value = value * sign * qty * 100
+                totals[key] += weighted_value
+                contributions[key] = round(weighted_value, 4)
         detail.append({
             "leg": leg_label,
-            "iv_pct": q["iv_pct"],
-            "delta": round(weighted["delta"], 4),
-            "gamma": round(weighted["gamma"], 4),
-            "theta": None if theta_invalid else round(weighted["theta"], 4),
+            "iv_pct": q.get('iv_pct'),
             "theta_source": theta_source,
-            "vega": round(weighted["vega"], 4),
+            "backfilled_greeks": q.get('backfilled_greeks', []),
+            **contributions,
         })
 
-    portfolio_greeks: dict[str, float | None] = {k: round(v, 4) for k, v in totals.items()}
-    if invalid_theta_legs:
-        portfolio_greeks["theta"] = None
+    portfolio_greeks = {k: None if k in missing else round(v, 4) for k, v in totals.items()}
+    invalid_theta_legs = missing.get('theta', [])
 
     result = {
         "legs": len(legs),
@@ -124,8 +122,8 @@ def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
         "portfolio_greeks": portfolio_greeks,
         "theta_valid": not invalid_theta_legs,
         "interpretation": _interpret(portfolio_greeks, len(invalid_theta_legs)),
-        "note": ("组合 Greeks 为各腿报价 Greeks 加权值，来源可为原生或 BS，theta=/日，vega=/1%IV；"
-                 "theta_source 为 dead_zero 或缺失的腿不计入组合 theta（整组置为 N/A）"),
+        "missing_greeks": missing,
+        "note": "逐项加权，任一腿缺值时该项合计为 N/A。theta 按日，vega 按 IV 每变化 1 个百分点计。",
     }
     if invalid_theta_legs:
         result["theta_invalid_legs"] = invalid_theta_legs
@@ -136,19 +134,27 @@ def calc_portfolio_greeks(legs: list[dict], rate: float = 0.045) -> dict:
 
 def _interpret(g: dict, invalid_theta_count: int = 0) -> str:
     parts = []
-    if abs(g["delta"]) < 0.1:
+    if g['delta'] is None:
+        parts.append('Delta 无有效数据')
+    elif abs(g["delta"]) < 0.1:
         parts.append("Delta 中性(方向风险小)")
     elif g["delta"] > 0:
         parts.append(f"看多敞口(delta={g['delta']:.2f})")
     else:
         parts.append(f"看空敞口(delta={g['delta']:.2f})")
     if g.get("theta") is None:
-        parts.append(f"theta 无有效数据({invalid_theta_count} 条腿为服务端死值,无法补算)")
+        parts.append(f"theta 无有效数据({invalid_theta_count} 条腿无法补算)")
+    elif g['theta'] == 0:
+        parts.append('theta 为零')
     elif g["theta"] > 0:
         parts.append(f"时间衰减有利(theta=+{g['theta']:.2f}/日)")
     else:
         parts.append(f"时间衰减不利(theta={g['theta']:.2f}/日)")
-    if g["vega"] > 0:
+    if g['vega'] is None:
+        parts.append('Vega 无有效数据')
+    elif g['vega'] == 0:
+        parts.append('vega 为零')
+    elif g["vega"] > 0:
         parts.append(f"看多波动(vega=+{g['vega']:.2f})")
     else:
         parts.append(f"看空波动(vega={g['vega']:.2f})")
@@ -169,18 +175,19 @@ def main():
         else:
             print(f"组合 Greeks({result['legs']} 腿)")
             print("  各腿明细:")
+            def display(value):
+                return 'N/A' if value is None else str(value)
+
             for d in result["detail"]:
-                iv_str = f"IV={d['iv_pct']}%" if d.get("iv_pct") is not None else "正股"
-                theta_str = "N/A(死值)" if d["theta"] is None else str(d["theta"])
-                print(f"    {d['leg']}  {iv_str}  delta={d['delta']} theta={theta_str} vega={d['vega']}")
-            pg = result["portfolio_greeks"]
-            theta_disp = f"{pg['theta']} /日" if pg["theta"] is not None else "N/A"
-            print(f"  组合计:")
-            print(f"    delta = {pg['delta']}")
-            print(f"    gamma = {pg['gamma']}")
-            print(f"    theta = {theta_disp}")
-            print(f"    vega  = {pg['vega']} /1%IV")
-            print(f"    rho   = {pg['rho']}")
+                iv_str = f"IV={d['iv_pct']}%" if d.get('iv_pct') is not None else (
+                    '正股' if d['theta_source'] == 'n/a' else 'IV=N/A')
+                print(f"    {d['leg']}  {iv_str}  delta={display(d['delta'])} "
+                      f"theta={display(d['theta'])} vega={display(d['vega'])}")
+            pg = result['portfolio_greeks']
+            print("  组合计:")
+            units = {'theta': ' /日', 'vega': ' /1%IV', 'rho': ' /1%rate'}
+            for key, value in pg.items():
+                print(f"    {key:<5} = {display(value)}{units.get(key, '')}")
             print(f"  解读: {result['interpretation']}")
     except Exception as e:
         print_error("组合 Greeks", str(e))

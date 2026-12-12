@@ -67,7 +67,7 @@ def fetch_business_segments(symbol: str, output_json: bool = False) -> dict:
         "分部": s.get("name", ""),
         "营收": _fmt_value(s.get("value")),
         "占比%": s.get("percent", ""),
-        "同比%": round(to_float(s.get("yoy")), 2) if to_float(s.get("yoy")) is not None else "",
+        "同比%": round(yoy, 2) if (yoy := to_float(s.get('yoy'))) is not None else "",
     } for s in segments]
     print_display_table(rows, columns=["分部", "营收", "占比%", "同比%"])
     return result

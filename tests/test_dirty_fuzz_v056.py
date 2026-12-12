@@ -15,6 +15,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _HERE = Path(__file__).parent
 _SCRIPTS = _HERE / ".." / "scripts"
@@ -23,9 +24,9 @@ for _sub in ("", "calendar", "decision", "flow", "fundamental", "intraday",
     sys.path.insert(0, str(_SCRIPTS / _sub))
 sys.path.insert(0, str(_HERE))
 
-import fixtures as FX  # noqa: E402
 import calc_indicators  # noqa: E402
 import common  # noqa: E402
+import fixtures as FX  # noqa: E402
 
 OK_EXCEPTIONS = (ValueError, RuntimeError)
 
@@ -238,12 +239,10 @@ def mutate(obj, mode):
             return 0
         if isinstance(obj, str) and _is_num_str(obj):
             return "0"
-    if mode == "empty":
-        if isinstance(obj, str):
-            return ""
-    if mode == "none":
-        if obj is None or isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
-            return None
+    if mode == 'empty' and isinstance(obj, str):
+        return ''
+    if mode == 'none' and (obj is None or isinstance(obj, (str, int, float)) and not isinstance(obj, bool)):
+        return None
     return obj
 
 # ---------------------------------------------------------------- 用例表 --
@@ -357,8 +356,8 @@ for _c in CASES:
         _c["extra"]["_build_series"] = {"series": HIST, "date_range": "a~b", "data_points": len(HIST)}
     if _c["mod"] == "get_iv_history":
         _c["extra"]["_load_history"] = HIST
-    if _c["mod"] == "get_option_quote":
-        _c["extra"]["run_cli"] = None
+    if _c["mod"] in ("get_option_quote", "check_entry_rules"):
+        _c["extra"]["run_cli"] = []
 
 # ---------------------------------------------------------------- 驱动 --
 
@@ -371,18 +370,13 @@ def _mod(name):
 
 
 def module_imports_of(mod):
-    import re
-    src = Path(mod.__file__).read_text(encoding="utf-8")
-    m = re.search(r"from common import \(  # noqa: E402\n((?:    [^\n]+\n)+)\)", src)
-    if not m:
-        return []
-    names = []
-    for line in m.group(1).split("\n"):
-        for n in line.strip().split(","):
-            n = n.strip()
-            if n and not n.startswith("#"):
-                names.append(n)
-    return names
+    """用实际导入的函数匹配夹具，支持别名和多种导入格式。"""
+    imports = {}
+    for local, fn in vars(mod).items():
+        name = getattr(fn, '__name__', None)
+        if name in F and fn is getattr(common, name, None):
+            imports[local] = name
+    return imports
 
 
 def _mk(v):
@@ -415,11 +409,11 @@ class TestDirtyDataNoCrash(unittest.TestCase):
     def _run_case(self, c, mode):
         mod = _mod(c["mod"])
         imports = module_imports_of(mod)
-        mock_names = [n for n in imports if n in F and n not in c["skip"]]
+        mock_names = [local for local, name in imports.items() if name not in c['skip']]
         saved = {n: getattr(mod, n) for n in mock_names}
         extra_saved = {}
         try:
-            mocks = {n: mutate(F[n], mode) for n in mock_names}
+            mocks = {n: mutate(F[imports[n]], mode) for n in mock_names}
             for k, v in c["extra"].items():
                 if k == "calc_indicators.get_kline_adjusted":
                     target, attr = calc_indicators, "get_kline_adjusted"
@@ -430,7 +424,9 @@ class TestDirtyDataNoCrash(unittest.TestCase):
             for n, v in mocks.items():
                 setattr(mod, n, _mk(v))
             buf_o, buf_e = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(buf_o), contextlib.redirect_stderr(buf_e):
+            # 阻止嵌套调用越过夹具访问真实行情。
+            with patch.object(common, 'run_cli', return_value=[]), \
+                 contextlib.redirect_stdout(buf_o), contextlib.redirect_stderr(buf_e):
                 c["call"](mod)
         except OK_EXCEPTIONS:
             pass
@@ -459,8 +455,12 @@ class TestUnitGuards(unittest.TestCase):
 
     def test_calc_hv_skips_none_closes(self):
         # None 收盘价整对跳过:有效对 <2 → None;≥2 → 正常出值不崩溃
-        self.assertIsNone(common.calc_hv([100.0, None, 102.0]))
-        self.assertGreater(common.calc_hv([100.0, None, 110.0, 121.0, 132.0], annualize=1), 0)
+        dirty: list = [100.0, None, 110.0, 121.0, 132.0]
+        self.assertIsNone(common.calc_hv(dirty[:3]))
+        hv = common.calc_hv(dirty, annualize=1)
+        if hv is None:
+            self.fail('缺少有效波动率')
+        self.assertGreater(hv, 0)
 
     def test_entry_rules_filters_dirty_bars(self):
         import check_entry_rules as cer
@@ -491,7 +491,7 @@ class TestUnitGuards(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 r = gdc.fetch_dividend_calendar(market="US", symbol="X.US",
-                                                watchlist=None, count=5,
+                                                watchlist=False, count=5,
                                                 output_json=False)
             self.assertIsInstance(r, dict)
         finally:

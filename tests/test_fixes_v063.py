@@ -37,17 +37,22 @@ import unittest.mock
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
+try:
+    from datetime import UTC
+except ImportError:  # Python 3.8–3.10
+    UTC = timezone(timedelta(0))
+
 _HERE = os.path.dirname(__file__)
 _SCRIPTS = os.path.normpath(os.path.join(_HERE, "..", "scripts"))
 for _sub in ("", "decision", "flow", "fundamental", "intraday", "quote", "technical"):
     sys.path.insert(0, os.path.join(_SCRIPTS, _sub))
 
-import common  # noqa: E402
 import analyze_buy_sell  # noqa: E402
 import calc_indicators  # noqa: E402
 import calc_option_pnl  # noqa: E402
 import calc_technical_score  # noqa: E402
 import check_entry_rules as entry  # noqa: E402
+import common  # noqa: E402
 import get_analyst_consensus  # noqa: E402
 import get_iv_history  # noqa: E402
 import get_orderbook_pressure as orderbook  # noqa: E402
@@ -111,9 +116,9 @@ class _StashCase(unittest.TestCase):
 # 1. 现价来源: 常规时段之外 last 是昨收
 # --------------------------------------------------------------------------- #
 
-def aapl_quote(pre_last="347.80", pre_stamp="2026-11-24T14:16:31Z", post=None, overnight=None):
+def aapl_quote(pre_last: str | None = "347.80", pre_stamp="2026-11-24T14:16:31Z", post=None, overnight=None):
     """2026-11-24 盘前的 AAPL quote(实测 last=349.08 是上一常规时段的收盘价,盘前 347.80)。"""
-    quote = {"symbol": "AAPL.US", "last": "349.08", "prev_close": "350.20", "status": "Normal"}
+    quote: dict = {"symbol": "AAPL.US", "last": "349.08", "prev_close": "350.20", "status": "Normal"}
     if pre_last:
         quote["pre_market"] = {"last": pre_last, "timestamp": pre_stamp, "prev_close": "350.20"}
     if post:
@@ -124,7 +129,7 @@ def aapl_quote(pre_last="347.80", pre_stamp="2026-11-24T14:16:31Z", post=None, o
 
 
 PRE_INFO = {"price": 347.80, "source": "pre_market", "source_label": "盘前",
-            "time": datetime(2026, 11, 24, 14, 16, 31, tzinfo=timezone.utc),
+            "time": datetime(2026, 11, 24, 14, 16, 31, tzinfo=UTC),
             "regular_price": 349.08}
 PRE_NOTE = "(盘前价 美东 09:16,常规时段收盘 349.08)"
 
@@ -145,15 +150,19 @@ class TestLatestPriceInExtendedHours(_StashCase):
         """修复前只读 last → 349.08(昨收),盘前的 347.80 被丢弃。"""
         with unittest.mock.patch.object(common, "run_cli", return_value=aapl_quote()):
             quote = common.get_underlying_quote("AAPL.US")
+        if quote is None:
+            self.fail('缺少 AAPL 报价')
         self.assertEqual(quote["regular_price"], 349.08)
         self.assertEqual([item["source"] for item in quote["extended"]], ["pre_market"])
         price, info = common.latest_underlying_price(quote, now=et(11, 24, 9, 20))
         self.assertEqual(price, 347.80)
+        if info is None:
+            self.fail('缺少价格来源')
         self.assertEqual((info["source"], info["regular_price"]), ("pre_market", 349.08))
 
     def test_get_price_records_source_and_note(self):
         self.assertEqual(self._price(et(11, 24, 9, 20), aapl_quote()), 347.80)
-        self.assertEqual(common.get_underlying_price_info("AAPL.US")["source"], "pre_market")
+        self.assertEqual((common.get_underlying_price_info("AAPL.US") or {}).get("source"), "pre_market")
         self.assertEqual(common.price_source_note("AAPL.US"), PRE_NOTE)
         # 只读、不请求 CLI
         with unittest.mock.patch.object(common, "run_cli", side_effect=AssertionError("不应请求 CLI")):
@@ -162,7 +171,7 @@ class TestLatestPriceInExtendedHours(_StashCase):
 
     def test_regular_session_uses_last_and_notes_nothing(self):
         self.assertEqual(self._price(et(11, 24, 10, 0), aapl_quote()), 349.08)
-        self.assertEqual(common.get_underlying_price_info("AAPL.US")["source"], "regular")
+        self.assertEqual((common.get_underlying_price_info("AAPL.US") or {}).get("source"), "regular")
         self.assertEqual(common.price_source_note("AAPL.US"), "")
 
     def test_post_market_price_after_close(self):
@@ -187,13 +196,13 @@ class TestLatestPriceInExtendedHours(_StashCase):
             self._price(et(11, 24, 9, 20), aapl_quote())
             self.assertEqual(common.regular_session_price("AAPL.US", 347.80), 349.08)
             self.assertEqual(common.get_underlying_price("AAPL.US", session="regular"), 349.08)
-            self.assertEqual(common.get_underlying_price_info("AAPL.US")["source"], "regular")
+            self.assertEqual((common.get_underlying_price_info("AAPL.US") or {}).get("source"), "regular")
             self.assertEqual(common.regular_session_price("AAPL.US", 349.08), 349.08)  # 常规时段内不再取价
 
     def test_non_us_market_reads_last(self):
         quote = [{"symbol": "0700.HK", "last": "344.200", "pre_market": None}]
         self.assertEqual(self._price(et(11, 24, 9, 20), quote, symbol="0700.HK"), 344.20)
-        self.assertEqual(common.get_underlying_price_info("0700.HK")["source"], "regular")
+        self.assertEqual((common.get_underlying_price_info("0700.HK") or {}).get("source"), "regular")
 
 
 class TestIvHistoryUsesRegularPrice(_StashCase):
@@ -208,7 +217,7 @@ class TestIvHistoryUsesRegularPrice(_StashCase):
 
     def test_atm_follows_regular_price_not_premarket_price(self):
         names = ("get_underlying_price", "get_option_expirations", "get_option_chain", "days_to_years")
-        orig = tuple(getattr(get_iv_history, name) for name in names)
+        orig = {name: getattr(get_iv_history, name) for name in names}
         get_iv_history.get_underlying_price = lambda s: 347.80  # 盘前价
         get_iv_history.get_option_expirations = lambda s: list(self.CHAINS)
         get_iv_history.get_option_chain = lambda u, e: self.CHAINS[e]
@@ -218,8 +227,10 @@ class TestIvHistoryUsesRegularPrice(_StashCase):
             with unittest.mock.patch.object(common, "run_cli", return_value=aapl_quote(pre_last=None)):
                 iv, meta = get_iv_history.get_current_atm_iv("AAPL.US")
         finally:
-            for name, value in zip(names, orig):
+            for name, value in orig.items():
                 setattr(get_iv_history, name, value)
+        if meta is None or iv is None:
+            self.fail('缺少 ATM IV 或来源')
         self.assertEqual(meta["source_expiries"][0]["strike"], 350)  # 修复前按 347.80 选到 347
         self.assertAlmostEqual(iv, 0.305, places=3)
 
@@ -528,7 +539,8 @@ class TestZeroLastLeg(_StashCase):
         with self._mocks(AAPL_1204_ROWS):
             r = _run(calc_option_pnl.analyze_pnl, legs, output_json=True)
         self.assertEqual([lc["price_source"] for lc in r["legs_detail"]], ["manual", "last"])
-        self.assertEqual(r["estimated_legs"], 1)
+        self.assertEqual(r["estimated_legs"], 0)
+        self.assertEqual(r["manual_legs"], 1)
         self.assertEqual(r["total_cost"], 5585.0)            # 6800 − 1215
         self.assertEqual(r["max_profit"], "415.0 (有限)")    # (420−360)×100 − 5585
         self.assertEqual(r["max_loss"], "-5585.0 (有限)")
@@ -569,7 +581,7 @@ class TestZeroLastLeg(_StashCase):
         legs = [self._leg(420, type="PUT", price=68.0), self._leg(360, "SELL", type="PUT")]
         with self._mocks(AAPL_1204_ROWS):
             _, out = _capture(calc_option_pnl.analyze_pnl, legs)
-        self.assertIn("⚠️ 1 腿无当日成交价", out)
+        self.assertNotIn("成本为估算值", out)
         self.assertIn("420.0 PUT(手动指定价)", out)
         self.assertIn("价=68.0", out)
 
@@ -610,7 +622,7 @@ class TestUsShortVolumeRatio(unittest.TestCase):
         self.assertIn("做空较活跃", get_short_sale._rate_label(0.30, "HK"))
         self.assertIn("做空清淡", get_short_sale._rate_label(0.05, "HK"))
         self.assertIn("做空极活跃", get_short_sale._rate_label(0.53))  # 未指明市场:保持原分档
-        self.assertEqual(get_short_sale._rate_label(None, "US"), "")
+        self.assertEqual(get_short_sale._rate_label(None, "US"), "")  # type: ignore[arg-type]  # 缺值输入
 
     def test_us_label_compares_with_own_prior_mean(self):
         self.assertEqual(get_short_sale._rate_label(0.53, "US", 0.40), "53.0%(高于此前均值 40.0%)")

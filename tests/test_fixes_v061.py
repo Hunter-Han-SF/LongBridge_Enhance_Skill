@@ -17,6 +17,8 @@ import io
 import os
 import sys
 import unittest
+from datetime import datetime
+from unittest.mock import patch
 
 _HERE = os.path.dirname(__file__)
 _SCRIPTS = os.path.normpath(os.path.join(_HERE, "..", "scripts"))
@@ -52,6 +54,12 @@ def _restore(orig):
 
 class TestThetaDeadFieldBackfill(unittest.TestCase):
     """服务端 theta==0 时必须 BS 补算并标注,不再把死值当真实数据透传。"""
+
+    def setUp(self):
+        as_of = common.market_now('US', datetime.fromisoformat('2026-12-11T16:00:00-05:00'))
+        clock = patch.object(common, 'market_now', return_value=as_of)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def test_dead_theta_backfilled_with_bs(self):
         orig = _patch_quote(lambda sym: dict(_DEAD_THETA_METRICS))

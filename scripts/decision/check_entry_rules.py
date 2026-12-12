@@ -43,19 +43,36 @@ for _p in (os.path.normpath(os.path.join(_HERE, "..")), _HERE,
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import common
-from common import (  # noqa: E402
-    counter_id_to_symbol, estimate_max_purchase_qty, get_account_assets, get_batch_quotes,
-    get_finance_calendar, get_heat_rank, get_heat_rank_keys, get_industry_rank,
-    get_institution_rating, get_kline_adjusted, get_symbol_news, get_underlying_price,
-    get_underlying_price_info, get_valuation, is_empty, kline_last_bar_in_progress,
-    normalize_records, parse_underlying, print_error, print_json, regular_session_price,
-    run_cli, to_float, to_int,
-)
-from indicators import atr as _atr  # noqa: E402
+import common  # noqa: E402
 from calc_relative_strength import trading_date  # noqa: E402
-from indicators import sma_series  # noqa: E402
+from common import (  # noqa: E402
+    counter_id_to_symbol,
+    estimate_max_purchase_qty,
+    get_account_assets,
+    get_batch_quotes,
+    get_finance_calendar,
+    get_heat_rank,
+    get_heat_rank_keys,
+    get_industry_rank,
+    get_institution_rating,
+    get_kline_adjusted,
+    get_symbol_news,
+    get_underlying_price,
+    get_underlying_price_info,
+    get_valuation,
+    is_empty,
+    kline_last_bar_in_progress,
+    normalize_records,
+    parse_underlying,
+    print_error,
+    print_json,
+    regular_session_price,
+    run_cli,
+    to_float,
+)
 from get_market_regime import assess_market_regime  # noqa: E402
+from indicators import atr as _atr  # noqa: E402
+from indicators import sma_series  # noqa: E402
 
 PIVOT_K = 3          # pivot 确认窗口:左右各 3 根
 NEAR_RES_PCT = 0.04  # D2「离强压力很近」: 上方压力距现价 ≤4%
@@ -233,7 +250,7 @@ def build_features(bars: list[dict], symbol: str = "US") -> dict:
     c = [float(b["close"]) for b in bars]
     o = [float(b["open"]) for b in bars]
     h = [float(b["high"]) for b in bars]
-    l = [float(b["low"]) for b in bars]
+    lows = [float(b["low"]) for b in bars]
     v = [to_float(b.get("volume")) for b in bars]
     v = [x if x is not None and math.isfinite(x) and x >= 0 else None for x in v]
     dates = [trading_date(b.get("time") or b.get("timestamp") or b.get("date"), symbol)
@@ -241,19 +258,20 @@ def build_features(bars: list[dict], symbol: str = "US") -> dict:
     n = len(c)
     last = c[-1]
 
-    vol_ratio = [None] * n
+    vol_ratio: list[float | None] = [None] * n
     for i in range(5, n):
-        previous = v[i - 5:i]
-        if v[i] is not None and None not in previous:
+        previous = [x for x in v[i - 5:i] if x is not None]
+        current = v[i]
+        if current is not None and len(previous) == 5:
             base = sum(previous) / 5
             if base > 0:
-                vol_ratio[i] = v[i] / base
+                vol_ratio[i] = current / base
     ma5, ma10 = sma_series(c, 5), sma_series(c, 10)
     ma20, ma60 = sma_series(c, 20), sma_series(c, 60)
     r6 = rsi_series(c, 6)
-    atr14 = _atr(h, l, c, 14) or max(last * 0.02, 1e-6)
+    atr14 = _atr(h, lows, c, 14) or max(last * 0.02, 1e-6)
 
-    pivots = find_pivots(h, l)
+    pivots = find_pivots(h, lows)
     levels = cluster_levels(pivots, last, atr14)
     # 剔除「最近 7 根内才首次出现的单一极值」——突破棒/破位棒自己刚创出的
     # 极值不是有效压力/支撑(B1 突破后的上方空间不应被突破棒自身高点封顶)。
@@ -289,12 +307,12 @@ def build_features(bars: list[dict], symbol: str = "US") -> dict:
 
     # 主要上行波段 → 斐波那契回撤(D3/B9)
     win = min(n, 250)
-    lo_i = min(range(n - win, n), key=lambda i: l[i])
+    lo_i = min(range(n - win, n), key=lambda i: lows[i])
     hi_i = max(range(lo_i, n), key=lambda i: h[i])
     fib = None
-    if hi_i > lo_i and (h[hi_i] - l[lo_i]) / max(l[lo_i], 1e-9) >= 0.15 and hi_i >= n - 120:
-        rng = h[hi_i] - l[lo_i]
-        fib = {"low": l[lo_i], "high": h[hi_i], "hi_idx": hi_i,
+    if hi_i > lo_i and (h[hi_i] - lows[lo_i]) / max(lows[lo_i], 1e-9) >= 0.15 and hi_i >= n - 120:
+        rng = h[hi_i] - lows[lo_i]
+        fib = {"low": lows[lo_i], "high": h[hi_i], "hi_idx": hi_i,
                "f382": h[hi_i] - 0.382 * rng, "f50": h[hi_i] - 0.5 * rng,
                "f618": h[hi_i] - 0.618 * rng}
 
@@ -319,7 +337,7 @@ def build_features(bars: list[dict], symbol: str = "US") -> dict:
     dd250 = 1 - last / max(h) if max(h) > 0 else 0.0
 
     return {
-        "n": n, "o": o, "c": c, "h": h, "l": l, "v": v,
+        "n": n, "o": o, "c": c, "h": h, "l": lows, "v": v,
         "last": last, "dates": dates, "vol_ratio": vol_ratio, "ma5": ma5, "ma10": ma10,
         "ma20": ma20, "ma60": ma60, "rsi6": r6,
         "rsi6_last": r6[-1], "atr": atr14, "atr_pct": atr14 / last if last else 0.0,
@@ -359,7 +377,7 @@ def check_rules(f: dict, opts: dict | None = None) -> dict:
         raise ValueError("lookback 必须为正数")
     if not math.isfinite(max_stop) or not 0 <= max_stop <= 100:
         raise ValueError("max-stop-pct 必须在 0 到 100 之间")
-    n, c, o, h, l, v = f["n"], f["c"], f["o"], f["h"], f["l"], f["v"]
+    n, c, v = f["n"], f["c"], f["v"]
     last = f["last"]
     ratios = f["vol_ratio"]
     R: dict[str, dict] = {}
@@ -377,8 +395,7 @@ def check_rules(f: dict, opts: dict | None = None) -> dict:
               if _zone_low(x) > last and cross_below_recently(c, _zone_low(x))]
     broke_strong = [x for x in broken if x["touches"] >= 2]
     res = f["resistance"]
-    near_res = res is not None and (_zone_low(res) - last) / last <= NEAR_RES_PCT
-    if broke_strong and near_res:
+    if broke_strong and res is not None and (_zone_low(res) - last) / last <= NEAR_RES_PCT:
         R["D2"] = _r("triggered", f"近{BROKE_BARS}日跌破强支撑 "
                      f"{_zone_text(broke_strong[0])}(触及{broke_strong[0]['touches']}次),"
                      f"上方压力 {_zone_text(res)}(距现价 {pct((_zone_low(res) - last) / last)})")
@@ -584,6 +601,11 @@ def check_rules(f: dict, opts: dict | None = None) -> dict:
     R["B8"] = _check_b8(f, opts)
     R["B9"] = _check_b9(f)
 
+    if opts.get('latest_bar_valid') is False:
+        for key in RULE_NAMES:
+            if key.startswith('B'):
+                R[key] = _r('manual', '最新日 K 不完整，暂停判断')
+
     # B0 与所有未确认的不买纪律阻断最终通过。
     triggered = [k for k in RULE_NAMES if R[k]["status"] == "triggered"]
     manual = [k for k in RULE_NAMES if R[k]["status"] == "manual" and k != "B0"]
@@ -611,7 +633,9 @@ def check_rules(f: dict, opts: dict | None = None) -> dict:
         reasons.append(f"B0 {R['B0']['evidence']}")
     if opts.get("regime_block"):
         reasons.append(f"大盘过滤({str(opts['regime_block'])[:60]})")
-    if reasons:
+    if 'latest_bar' in data_quality:
+        verdict, v_reasons = '⏸️ 观望(日 K 不完整)', []
+    elif reasons:
         verdict, v_reasons = "❌ 不买", reasons
     elif matched and required:
         verdict = "⏸️ 观望(结构符合，纪律待确认)"
@@ -722,15 +746,15 @@ def _check_b3(f: dict) -> dict:
 
 def _check_b4(f: dict) -> dict:
     """W底/双底: 颈线放量突破 → 回踩不破颈线。"""
-    n, c, v, h = f["n"], f["c"], f["v"], f["h"]
+    n, c, h = f["n"], f["c"], f["h"]
     ratios = f["vol_ratio"]
     pl = f["piv_lows"]
     pair = None
     for i in range(len(pl) - 1):
         a, b = pl[i], pl[i + 1]
-        if b["idx"] - a["idx"] >= 5 and b["idx"] >= n - 25:
-            if abs(b["price"] - a["price"]) / min(a["price"], b["price"]) <= 0.04:
-                pair = (a, b)
+        if (b["idx"] - a["idx"] >= 5 and b["idx"] >= n - 25
+                and abs(b["price"] - a["price"]) / min(a["price"], b["price"]) <= 0.04):
+            pair = (a, b)
     if not pair:
         return _r("none", "未检出双重底结构")
     a, b = pair
@@ -749,7 +773,7 @@ def _check_b4(f: dict) -> dict:
 
 def _check_b5(f: dict) -> dict:
     """连续上涨后第一次回踩 5/10 日线不破,买盘明显。"""
-    n, c, o, l = f["n"], f["c"], f["o"], f["l"]
+    n, c, o, lows = f["n"], f["c"], f["o"], f["l"]
     ma5, ma10, ma20 = f["ma5"], f["ma10"], f["ma20"]
     if not (ma5[-1] and ma10[-1] and ma20[-1]):
         return _r("na", "均线数据不足")
@@ -765,7 +789,7 @@ def _check_b5(f: dict) -> dict:
             break
     if run > 2:
         return _r("none", f"已连续 {run} 根阴跌至均线(非首次回踩)")
-    touched = [m for m in (ma5[-1], ma10[-1]) if l[-1] <= m]
+    touched = [m for m in (ma5[-1], ma10[-1]) if lows[-1] <= m]
     if not touched:
         return _r("none", "未回踩到 5/10 日线")
     # 守住「触及的最深一根」均线即可: 经典 10 日线回踩会同时下穿 5 日线,
@@ -773,7 +797,7 @@ def _check_b5(f: dict) -> dict:
     deepest = touched[-1]
     held = c[-1] >= deepest
     body = abs(c[-1] - o[-1])
-    lower = min(c[-1], o[-1]) - l[-1]
+    lower = min(c[-1], o[-1]) - lows[-1]
     # max(body,ε) 守卫: 完全无实体且无下影的平十字星 0>=0 会误判「买盘明显」
     strong_buy = c[-1] > o[-1] or (lower > 0 and lower >= 0.5 * max(body, 1e-9))
     if held and strong_buy:
@@ -785,7 +809,7 @@ def _check_b5(f: dict) -> dict:
 
 def _check_b6(f: dict) -> dict:
     """缩量阴线创近期低点 → 放量看涨吞没大阳线(上影短)。"""
-    c, o, v = f["c"], f["o"], f["v"]
+    c, o = f["c"], f["o"]
     n = f["n"]
     ratios = f["vol_ratio"]
     p = n - 2
@@ -810,7 +834,7 @@ def _check_b6(f: dict) -> dict:
 
 def _check_b7(f: dict) -> dict:
     """缩量阴线创近期低点 → 标准放量锤子线(下影≥2倍实体,上影极短)。"""
-    c, o, v, h, l = f["c"], f["o"], f["v"], f["h"], f["l"]
+    c, o, h, lows = f["c"], f["o"], f["h"], f["l"]
     n = f["n"]
     ratios = f["vol_ratio"]
     p = n - 2
@@ -824,12 +848,12 @@ def _check_b7(f: dict) -> dict:
     body = abs(c[-1] - o[-1])
     if body <= 0:
         return _r("none", "十字星,非标准锤子")
-    lower = min(c[-1], o[-1]) - l[-1]
+    lower = min(c[-1], o[-1]) - lows[-1]
     upper = h[-1] - max(c[-1], o[-1])
-    rng = h[-1] - l[-1]
+    rng = h[-1] - lows[-1]
     vol_ok = ratios[-1] is not None and ratios[-1] >= 1.2
     if lower >= 2 * body and upper <= 0.35 * body and rng > 0 and \
-       (c[-1] - l[-1]) / rng >= 0.6 and vol_ok:
+       (c[-1] - lows[-1]) / rng >= 0.6 and vol_ok:
         return _r("matched", f"标准锤子线(下影 {lower / body:.1f} 倍实体)且放量,"
                   "止跌形态有效性排序第一")
     return _r("none", "当日无标准放量锤子线")
@@ -837,7 +861,7 @@ def _check_b7(f: dict) -> dict:
 
 def _check_b8(f: dict, opts: dict) -> dict:
     """板块突破日,成分股放量实体大阳突破最近压力(个股半边自动,板块半边人工)。"""
-    c, o, v, h = f["c"], f["o"], f["v"], f["h"]
+    c, o, h = f["c"], f["o"], f["h"]
     n = f["n"]
     ratios = f["vol_ratio"]
     breakout = None
@@ -873,7 +897,7 @@ def _check_b8(f: dict, opts: dict) -> dict:
 
 def _check_b9(f: dict) -> dict:
     """回撤不破斐波那契 + RSI(6)<20 超卖 + 底背离 + 止跌形态,四者齐备。"""
-    c, o, h, l = f["c"], f["o"], f["h"], f["l"]
+    c, o, lows = f["c"], f["o"], f["l"]
     fib = f["fib"]
     parts = []
     ok_fib = fib is not None and c[-1] >= fib["f618"]
@@ -885,7 +909,7 @@ def _check_b9(f: dict) -> dict:
     ok_div = f["bullish_div"] is not None
     parts.append(f"底背离:{'✓' if ok_div else '✗'}")
     body = abs(c[-1] - o[-1])
-    lower = min(c[-1], o[-1]) - l[-1]
+    lower = min(c[-1], o[-1]) - lows[-1]
     candle = (lower >= 1.5 * max(body, 1e-9)) or (c[-1] > o[-1] and c[-2] < o[-2]
                                                    and c[-1] >= o[-2])
     parts.append(f"止跌形态:{'✓' if candle else '✗'}")
@@ -966,8 +990,10 @@ def _in_heat_rank(symbol: str) -> bool | None:
         keys = get_heat_rank_keys(market)
         if is_empty(keys):
             return None
-        data = get_heat_rank(keys[0].get("key") if isinstance(keys[0], dict) else keys[0],
-                             count=20)
+        key = keys[0].get('key') if isinstance(keys[0], dict) else keys[0]
+        if not key:
+            return None
+        data = get_heat_rank(str(key), count=20)
         # get_heat_rank 返回 {bmp, updated_at, lists:[...]}(键名是复数 lists)
         items = data.get("lists") or data.get("list") or data.get("items") or []
         target_ticker, _ = parse_underlying(symbol)
@@ -1176,7 +1202,7 @@ def _auto_d6(symbol: str, f: dict, intraday_bar: bool,
             for p in peer_list:
                 if not isinstance(p, dict):
                     continue
-                psym = str(p.get("symbol") or counter_id_to_symbol(p.get("counter_id")) or "").strip()
+                psym = str(p.get("symbol") or counter_id_to_symbol(p.get("counter_id") or "") or "").strip()
                 if psym and psym.upper() != target_sym:
                     peer_syms.append(psym)
             if len(peer_syms) >= 4:
@@ -1196,13 +1222,29 @@ def _auto_d6(symbol: str, f: dict, intraday_bar: bool,
                             f"上一交易日 {pct(day_ret)},在 {len(peer_rets)} 只抽样同行中偏弱"
                             ";请确认是否居全板块跌幅前10%(用 --sector-top-decline yes/no)")
         except Exception:
-            pass
+            return None
     return None
 
 
 # ---------------------------------------------------------------------------
 # 风险定仓计算器 (Position Sizing)
 # ---------------------------------------------------------------------------
+
+MARKET_CURRENCY = {"US": "USD", "HK": "HKD", "CN": "CNY", "SH": "CNY", "SZ": "CNY", "SG": "SGD"}
+
+
+def validate_sizing_inputs(capital: float | None, risk_pct: float, max_pos_pct: float) -> None:
+    for name, value in (("risk-pct", risk_pct), ("max-pos-pct", max_pos_pct)):
+        if not math.isfinite(value) or not 0 < value <= 100:
+            raise ValueError(f"{name} 必须在 (0, 100] 之间")
+    if capital is not None and (not math.isfinite(capital) or capital <= 0):
+        raise ValueError("capital 必须为有限正数")
+
+
+def unavailable_sizing(currency: str | None, source: str, reason: str) -> dict:
+    return {"status": "unavailable", "currency": currency, "capital_source": source,
+            "recommended_shares": 0, "reason": reason, "warnings": []}
+
 
 def calc_position_sizing(
     entry_price: float | None,
@@ -1220,17 +1262,12 @@ def calc_position_sizing(
     ext_price: float | None = None,
 ) -> dict:
     """按单笔最大止损风险比例与单票仓位上限计算建议买入股数(含每手取整与账户可买核对)。"""
-    if not math.isfinite(risk_pct) or not 0 < risk_pct <= 100:
-        raise ValueError("risk-pct 必须在 (0, 100] 之间")
-    if not math.isfinite(max_pos_pct) or not 0 < max_pos_pct <= 100:
-        raise ValueError("max-pos-pct 必须在 (0, 100] 之间")
-    lot = max(1, int(lot_size or 1))
+    validate_sizing_inputs(None, risk_pct, max_pos_pct)
+    lot = common.nonnegative_count(lot_size)
+    if not lot:
+        return unavailable_sizing(currency, capital_source, "每手股数无效")
     if capital is None or not math.isfinite(capital) or capital <= 0:
-        return {
-            "status": "unavailable", "currency": currency,
-            "capital_source": capital_source, "recommended_shares": 0,
-            "reason": "未取得有效总资金", "warnings": [],
-        }
+        return unavailable_sizing(currency, capital_source, "未取得有效总资金")
 
     risk_budget = capital * (risk_pct / 100.0)
     max_notional = capital * (max_pos_pct / 100.0)
@@ -1302,38 +1339,46 @@ def _resolve_sizing_for_symbol(
     use_account: bool,
     risk_pct: float,
     max_pos_pct: float,
+    *,
+    account_assets: dict | None = None,
 ) -> dict | None:
     if capital is None and not use_account:
         return None
-    inst_ccy = {"US": "USD", "HK": "HKD", "CN": "CNY", "SH": "CNY", "SZ": "CNY", "SG": "SGD"}.get(market, "USD")
+    inst_ccy = MARKET_CURRENCY.get(market)
+    cap_src = "manual" if capital is not None else "account_net_assets"
+    if not inst_ccy:
+        return unavailable_sizing(None, cap_src, "无法确定市场计价币种")
     lot = 1
     if market != "US":
         try:
-            s_rows = normalize_records(run_cli("static", symbol))
-            if s_rows:
-                lot = to_int(s_rows[0].get("lot_size")) or 1
-        except Exception:
-            lot = 1
+            rows = normalize_records(run_cli("static", symbol))
+        except common.LongbridgeCliError:
+            rows = []
+        row = next((r for r in rows if str(r.get('symbol') or symbol).upper() == symbol.upper()), {})
+        lot = common.nonnegative_count(row.get('lot_size'))
+        if not lot:
+            return unavailable_sizing(inst_ccy, cap_src, "无法确认每手股数")
+        if str(row.get('currency') or '').upper() != inst_ccy:
+            return unavailable_sizing(inst_ccy, cap_src, "标的计价币种与资金币种不符或未知")
 
     cap = capital
-    cap_src = "manual"
     buy_power = cash_max_qty = margin_max_qty = None
     if cap is None and use_account:
         try:
-            assets = get_account_assets(inst_ccy)
-        except Exception:
+            assets = get_account_assets(inst_ccy) if account_assets is None else account_assets
+        except common.LongbridgeCliError:
             assets = {}
+        if assets.get('currency') != inst_ccy:
+            return unavailable_sizing(inst_ccy, cap_src, f"未取得 {inst_ccy} 账户资产")
         cap = to_float(assets.get("net_assets"))
         buy_power = to_float(assets.get("buy_power"))
-        inst_ccy = str(assets.get("currency") or inst_ccy)
-        cap_src = "account_net_assets"
-        if entry_price and entry_price > 0:
+        if account_assets is None and cap and cap > 0 and entry_price and entry_price > 0:
             try:
                 mq = estimate_max_purchase_qty(symbol, entry_price)
                 cash_max_qty = mq.get("cash_max_qty")
                 margin_max_qty = mq.get("margin_max_qty")
             except Exception:
-                pass
+                cash_max_qty = margin_max_qty = None
 
     return calc_position_sizing(
         entry_price, stop_price, cap,
@@ -1391,7 +1436,7 @@ def render(symbol: str, result: dict, price, generated: str) -> None:
         r = R[k]
         print(f"    {_ICON.get(r['status'], ' ')} [{k}] {RULE_NAMES[k]} — {r['evidence']}")
     print("  ◆ 候选买点形态:")
-    for k in [f"B{i}" for i in range(0, 10)]:
+    for k in [f"B{i}" for i in range(10)]:
         r = R[k]
         print(f"    {_ICON.get(r['status'], ' ')} [{k}] {RULE_NAMES[k]} — {r['evidence']}")
     print(f"\n  {'─' * 56}")
@@ -1400,7 +1445,7 @@ def render(symbol: str, result: dict, price, generated: str) -> None:
         print(f"    · {why}")
     sz = result.get("position_sizing")
     if isinstance(sz, dict):
-        print(f"\n  ◆ 风险定仓测算:")
+        print("\n  ◆ 风险定仓测算:")
         if sz.get("status") == "ok":
             lim = "单笔风险预算" if sz.get("limiting_factor") == "risk_budget" else "单票仓位上限"
             print(
@@ -1417,15 +1462,20 @@ def render(symbol: str, result: dict, price, generated: str) -> None:
                 print(f"    ⚠️ {w}")
         else:
             print(f"    {sz.get('reason', '未生成定仓')}")
-    print(f"\n  ⚠️ 纪律参考非投资建议;形态识别为算法近似,请人工复核。")
-    print(f"  人工项回答方式: --sector-top-decline/--recent-stopout/--familiar/")
-    print(f"                 --prepost-move/--sector-breakout yes|no;")
-    print(f"  B0 自定目标可用 --target-price。")
-    print(f"  B8 板块可 --sector <行业名> 自动查当日涨幅(阈值 --sector-chg-pct)。")
+    print("\n  ⚠️ 形态识别为算法近似，请人工复核。")
+    print("  人工项可用 --sector-top-decline/--recent-stopout/--familiar/")
+    print("             --prepost-move/--sector-breakout yes|no 回答。")
+    print("  B0 自定目标可用 --target-price。")
+    print("  B8 板块可 --sector <行业名> 自动查当日涨幅(阈值 --sector-chg-pct)。")
 
 
 def analyze(symbol: str, args) -> dict:
     market = symbol.rsplit(".", 1)[-1].upper() if "." in symbol else "US"
+    cap_arg = getattr(args, "capital", None)
+    use_acc = bool(getattr(args, "use_account", False))
+    risk_pct = float(getattr(args, "risk_pct", 1.0))
+    max_pos_pct = float(getattr(args, "max_pos_pct", 20.0))
+    validate_sizing_inputs(cap_arg, risk_pct, max_pos_pct)
     if args.lookback <= 0 or not 0 <= args.max_stop_pct <= 100:
         raise ValueError("lookback 必须为正数，max-stop-pct 必须在 0 到 100 之间")
     if args.earnings_days is not None and args.earnings_days < 0:
@@ -1440,8 +1490,8 @@ def analyze(symbol: str, args) -> dict:
     latest_bar = bars[-1] if bars else None
     # 脏数据防线:任一 OHLC 缺失/为 None 的 K 线整根剔除(与 v0.5.3 对
     # calc_indicators 的处理同款),避免 float(None) 与指标错位
-    bars = [b for b in bars
-            if all(to_float(b.get(k)) is not None for k in ("open", "close", "high", "low"))]
+    bars = [b for b in bars if isinstance(b, dict)
+            and all(to_float(b.get(k)) is not None for k in ("open", "close", "high", "low"))]
     if len(bars) < 30:
         raise RuntimeError(f"K线不足 30 根(实际 {len(bars)}),无法检查")
     latest_bar_valid = bars[-1] is latest_bar
@@ -1492,7 +1542,7 @@ def analyze(symbol: str, args) -> dict:
         opts["sector_date"] = common.market_date(market)
         if note:
             opts["sector_detail"] = note
-    if not args.sector_top_decline:
+    if latest_bar_valid and not args.sector_top_decline:
         opts["d6_auto"] = _auto_d6(symbol, f, intraday, industry_info=industry_info)
     if not args.prepost_move and live:
         opts["d11_auto"] = _auto_d11(symbol, price_info, f["atr_pct"], opts["earnings_days"])
@@ -1503,25 +1553,23 @@ def analyze(symbol: str, args) -> dict:
             regime_info = assess_market_regime(market, now=now)
         except Exception:
             regime_info = None
-        if getattr(args, "strict_regime", False) and isinstance(regime_info, dict):
-            if regime_info.get("regime") == "risk_off" or regime_info.get("tier1_24h"):
-                opts["regime_block"] = f"{regime_info.get('label', '')}: {regime_info.get('summary', '')}"
+        if (getattr(args, "strict_regime", False) and isinstance(regime_info, dict)
+                and (regime_info.get("regime") == "risk_off" or regime_info.get("tier1_24h"))):
+            opts["regime_block"] = f"{regime_info.get('label', '')}: {regime_info.get('summary', '')}"
 
     result = check_rules(f, opts)
-    cap_arg = getattr(args, "capital", None)
-    use_acc = bool(getattr(args, "use_account", False))
-    risk_pct = float(getattr(args, "risk_pct", 1.0) or 1.0)
-    max_pos_pct = float(getattr(args, "max_pos_pct", 20.0) or 20.0)
-    if cap_arg is not None and (not math.isfinite(cap_arg) or cap_arg <= 0):
-        raise ValueError("capital 必须为有限正数")
     ext_px = (to_float(price_info.get("price"))
               if isinstance(price_info, dict) and price_info.get("source") != "regular"
               else None)
-    sizing = _resolve_sizing_for_symbol(
-        symbol, market, price, result["levels"]["support"], ext_px,
-        cap_arg, use_acc, risk_pct, max_pos_pct,
-    )
-    result.update({"symbol": symbol, "price": price,
+    if not latest_bar_valid and (cap_arg is not None or use_acc):
+        source = 'manual' if cap_arg is not None else 'account_net_assets'
+        sizing = unavailable_sizing(MARKET_CURRENCY.get(market), source, '最新日 K 不完整，暂停定仓')
+    else:
+        sizing = _resolve_sizing_for_symbol(
+            symbol, market, price, result["levels"]["support"], ext_px,
+            cap_arg, use_acc, risk_pct, max_pos_pct,
+        )
+    result.update({"symbol": symbol, "price": price, "latest_bar_valid": latest_bar_valid,
                    "price_source": "quote" if live else "last_daily_close",
                    "price_note": _price_note(price_info, result["levels"]["support"]),
                    "underlying_price_info": price_info,

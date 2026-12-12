@@ -25,9 +25,10 @@ for _sub in ("", "calendar", "decision", "fundamental", "market", "quote", "sent
     sys.path.insert(0, os.path.join(_SCRIPTS, _sub))
 sys.path.insert(0, _HERE)
 
-import common  # noqa: E402
 import check_entry_rules as cer  # noqa: E402
+import common  # noqa: E402
 import scan_watchlist as scanner  # noqa: E402
+
 from tests import test_entry_rules_v050 as fixtures  # noqa: E402
 
 
@@ -102,6 +103,8 @@ class TestCliCacheAndThreadSafety(unittest.TestCase):
             common.get_batch_quotes(["AAPL.US", "MSFT.US"])
             q_aapl = common.get_underlying_quote("AAPL.US")
             q_msft = common.get_underlying_quote("MSFT.US")
+            if q_aapl is None or q_msft is None:
+                self.fail('缓存中缺少已预取的报价')
             self.assertEqual(q_aapl["regular_price"], 354.07)
             self.assertEqual(q_msft["regular_price"], 498.0)
             self.assertEqual(spy.call_count, 2)
@@ -244,6 +247,7 @@ class TestWatchlistScanner(unittest.TestCase):
         with mock.patch.object(scanner, "get_watchlist_groups", return_value=wl_groups), \
              mock.patch.object(scanner, "get_batch_quotes", return_value=quotes), \
              mock.patch.object(scanner, "assess_market_regime", return_value=reg), \
+             mock.patch.object(cer, 'get_valuation', return_value={}), \
              mock.patch.object(scanner, "_closed_dates", return_value=set()), \
              mock.patch.object(scanner, "get_kline_adjusted", side_effect=kline_side), \
              mock.patch.object(scanner, "get_finance_calendar", return_value=[]), \
