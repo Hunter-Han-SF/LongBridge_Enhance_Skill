@@ -8,18 +8,18 @@ description: |
   ⑥技术面(MA/MACD/RSI/KDJ/BOLL/ATR/OBV/量比/52周/信号/评分/相对强度/Beta/服务端quant)
   ⑦基本面(估值分位/分析师评级/目标价/EPS预测/财务健康/股息/多股对比/业务分部/行业排行/共识/公司行动/经营回顾/公司档案)
   ⑧日内微观(VWAP/盘口压力/逐笔价格方向/量价分布Volume Profile)
-  ⑨买卖决策仪表盘 ⑩选股器(预设策略/自定义指标条件筛选)。
+  ⑨买卖决策仪表盘/资金分位/信号回测/权重校准 ⑩选股器(预设策略/自定义指标条件筛选)。
   信号源:内部人交易(SEC Form 4)/13F机构持仓/基金持仓/机构股东/指数成分/AH溢价。
   Triggers: 期权策略,straddle,spread,butterfly,collar,iron condor,credit spread,option chain,put call ratio,capital flow,order flow,short sale,
   earnings calendar,market temperature,expected move,risk reversal,screener,warrant,insider,POC,
   隐含波动率,做空,均线,金叉,死叉,超买超卖,支撑阻力,52周新高,技术分析,市盈率,ROE,毛利率,净利率,
   负债率,自由现金流,股息率,收息,筹码分布,买卖盘,选股,筛选,低估值选股,权证,认购证,认沽证,
   高管买卖,股东变动,成分股,板块轮动,同行对比,营收拆分,分红日历,合股,IPO申购,暗盘,基石投资者,
-  CPI,PMI,该买吗,该卖吗,买卖信号,多空对照
+  CPI,PMI,该买吗,该卖吗,买卖信号,多空对照,backtest,样本外,最大回撤,盈亏比
 license: MIT
 metadata:
   author: community
-  version: "0.7.2"
+  version: "0.8.0"
   risk_level: read_only
   requires_login: true
   default_install: true
@@ -62,7 +62,8 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 
 ## 能力边界(重要)
 
-本版变更和长桥实测见 [0.7.2 数据质量与验证记录](docs/fixes-2026-12-12-v072.md)。上一版见 [0.7.1 风险与计算修复记录](docs/fixes-2026-12-12-v071.md)。
+本版用法及长桥实测见 [0.8.0 评分与样本外回测](docs/feat-2026-12-12-v080.md)。
+历史记录见 [0.7.2 数据质量](docs/fixes-2026-12-12-v072.md) 和 [0.7.1 风险与计算](docs/fixes-2026-12-12-v071.md)。
 
 - **期权部分**:实现 A 档(原生)+ B 档(计算),不实现 C 档(期权逐笔异动/0DTE —— Longbridge 无数据源)。
   详见 [references/capability-map.md](references/capability-map.md)。
@@ -94,7 +95,8 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 ## 前提条件
 
 1. **longbridge CLI** 已安装并登录(`longbridge auth login`)
-2. **Python 3.8+**，仅需标准库，无需 longport SDK。0.7.2 离线测试已在 Windows 的 Python 3.8.10 和 3.13.15 上通过。
+2. **Python 3.8+**，仅需标准库，无需 longport SDK。
+   0.8.0 在 Windows Python 3.8.10 和 3.13.15 上均通过 583 项离线测试。
 3. 期权模块需账户开通 **OPRA 期权行情权限**(其余模块不需要;基本面/日内/技术面仅需股票行情)
 
 环境检查:
@@ -115,7 +117,7 @@ python scripts/check_env.py
 ├── technical/   # ⑥ 技术面(指标库/综合评分/相对强度/服务端quant)
 ├── fundamental/ # ⑦ 基本面(估值/评级/财务/股息/对比/分部/行业/共识/公司档案/信号源)
 ├── intraday/    # ⑧ 日内微观(VWAP/盘口/逐笔/量价分布)
-├── decision/    # ⑨ 买卖决策(方向评分与事件风险仪表盘 + 入场纪律28条军规)
+├── decision/    # ⑨ 买卖决策(仪表盘、收盘快照、信号回测、批量扫描和入场纪律)
 └── screener/    # ⑩ 选股器(预设策略/自定义条件)
 ```
 运行示例:
@@ -627,18 +629,44 @@ python scripts/quote/get_warrant.py --issuers                          # 发行�
 
 ### 🎯 跨模块旗舰
 
-#### 买卖决策仪表盘（五类方向输入 + 独立事件与大盘风险）
+#### 买卖决策仪表盘
+
 ```bash
-python scripts/decision/analyze_buy_sell.py AAPL.US [--no-regime] [--json]
+python scripts/decision/analyze_buy_sell.py AAPL.US --json
+python scripts/decision/analyze_buy_sell.py AAPL.US --no-regime --record
 ```
-- 技术面必须可用，方向维度有效权重至少为 60 才给信号。方向权重为技术 30、估值 15、资金 20、美股期权 10、分析师 15。财报在 7 天内（最多 7 分）与大盘环境逆风/3星核心宏观（`caution` 6 分 / `risk_off` 12 分，合计封顶 15 分）单独列示为事件风险扣分，只削弱偏多信号（最低降至 50），不参与方向覆盖；可用 `--no-regime` 跳过大盘检查。
-  - `[权重]` 方向评分:
-    - 技术(30)、估值(15)、资金(20)、美股期权(10)、分析师(15)
-  - 输出:
-    - 方向维度得分、覆盖权重、独立事件风险、多空对照与综合信号(看多/偏多/中性/偏空/看空)
+
+- `directional_score` 按技术 30、估值 15、资金 20、美股成交量 P/C 10、分析师 15 加权。
+  技术面必需，且有效基础权重须达到 60。`coverage_pct` 表示方向数据覆盖率，`data_quality` 列明缺项及限制。
+- 大单净流比例按该股此前 400 自然日内最多 252 个收盘样本排名。盘中或不足 20 个样本时按 `50 × (1 + 净流比例)` 计分。
+- `volatility_score` 越高代表 IV 相对同期限 HV 越贵，不推断涨跌。`event_risk_score` 衡量已知财报和大盘风险。
+  财报在 7 天内扣 7 分，大盘 `caution` 扣 6 分、`risk_off` 扣 12 分，合计封顶 15 分。
+  `composite_score` 仅削弱偏多方向，最多降至 50。`--no-regime` 跳过大盘。
 - 资金面的沽空部分只对港股计分(卖空成交占比 ≥30% 扣 10、≤10% 加 5);美股空头成交占比含做市对冲、不代表看空情绪,只展示并标明「不计分」
 - 现价为最新时段的价格:盘前/盘后/夜盘运行时取延长时段最新价,并标注来源和常规时段收盘价(JSON `underlying_price_source`)
 - 信号补充:内部人交易/13F变动/基金持仓可作额外独立参考(get_insider_trades 等)
+
+#### 收盘信号回测与权重校准
+
+```bash
+python scripts/decision/backtest_signals.py NVDA.US TSM.US MSFT.US \
+  --count 1000 --horizons 1,5,10,20
+python scripts/decision/backtest_signals.py --input bars.json --trades --json
+python scripts/decision/scan_watchlist.py NVDA.US TSM.US MSFT.US \
+  --full --sort direction --record
+python scripts/decision/backtest_signals.py NVDA.US --mode dashboard \
+  --horizons 5 --calibrate --model-out weights.json
+python scripts/decision/analyze_buy_sell.py NVDA.US --model weights.json
+```
+
+- 默认 `technical` 用截至信号日的 300 根前复权日 K 复算技术分。`--input` 只读本地 JSON，可完全离线。
+- `dashboard` 使用当时保存的因子，缺失日期跳过。只有用户要求留存信号时才加 `--record`，在交易日收盘后执行。
+  数据库默认为 `~/.lbr_signal_history/signals.sqlite3`。
+  可用 `LBR_SIGNAL_HISTORY_DIR` 改目录。此开关与 IV 记录相互独立。
+- 默认按信号日期前 70% 训练，`--split-date` 指定样本外起点。次日开盘入场，第 N 日收盘退出，单边成本默认 5 bp。
+  说明结果时同时报告持有期、笔数、累计收益、胜率、最大回撤、盈亏比与持有基准。少于 30 笔须提示样本不足。
+- `--calibrate` 仅用于仪表盘。每因子至少 30 个不同训练日期才参与校准。`--model-out` 要求单一持有期且目标文件不存在。
+  单票或完整扫描显式使用 `--model` 才加载。三股实测只验证技术信号，完整仪表盘和入场形态的收益仍待验证。
 
 #### 入场纪律检查器(28条军规) + 风险定仓计算器
 ```bash
@@ -657,6 +685,8 @@ python scripts/decision/scan_watchlist.py [--group 核心池] [--capital 50000] 
 python scripts/decision/scan_watchlist.py --positions --full --use-account
 python scripts/decision/scan_watchlist.py AAPL.US MSFT.US NVDA.US --only-setups
 ```
+
+- `--full` 支持 `--record`、`--model`、`--sort direction` 和 `--sort composite`。缺失综合分时保留空值。
 - `--fast` 扫描技术分、买点、止损盈亏比和财报。`--full` 增加仪表盘评分。并发扫描支持 `--json`，`--market CN` 包括 `.SH` 和 `.SZ`。`LBR_CACHE_TTL=0` 可关闭进程内行情缓存。
 - 手动资金按单一币种使用。扫描包含多个币种时，请分币种运行 `--capital`。`--use-account` 按币种分别查询净资产。资金或每手股数无法确认时，保留分析并在 `position_sizing.reason` 说明暂停原因。各标的建议独立计算，不能直接相加作为组合仓位。
 - 把纪律清单变成可执行判定:**下跌12不买(D1-D12) + 上涨6不买(U1-U6) +
@@ -897,7 +927,10 @@ longbridge-pro/
     │   ├── get_trade_flow.py           # 逐笔价格方向比 + 大单
     │   └── get_trade_stats.py          # 量价分布(POC/Value Area)
     ├── decision/              # ⑨ 买卖决策
-    │   ├── analyze_buy_sell.py         # 方向评分与事件风险仪表盘(旗舰)
+    │   ├── analyze_buy_sell.py         # 方向、波动率相对定价与事件风险
+    │   ├── backtest_signals.py         # 技术回测与仪表盘回放
+    │   ├── signal_history.py           # 本地收盘快照和资金分位
+    │   ├── signal_model.py             # 方向评分与训练期权重校准
     │   ├── check_entry_rules.py        # 入场纪律检查器(28条军规+风险定仓)
     │   └── scan_watchlist.py           # 自选股/持仓批量扫描器(--fast/--full)
     └── screener/              # ⑩ 选股器

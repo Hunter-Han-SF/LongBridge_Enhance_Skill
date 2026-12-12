@@ -510,6 +510,27 @@ finance-calendar 六类别同构(`{date, list:[{date, count, infos[]}]}`):
   - **ahpremium_rate<0 = H股折价**(如 -0.266 = H 比 A 便宜 26.6%)
   - 仅 A+H 双市场标的;非双市场返回空 klines
 
+## 模块⑨ 收盘信号、评分与回测（0.8.0）
+
+| 数据 | 来源与限制 | 输出 |
+| --- | --- | --- |
+| 方向 | 五类方向因子 | `factor_scores`、`directional_score`、`directional_signal` |
+| 数据质量 | 覆盖和缺项 | `coverage_pct`、`data_quality.level`、`data_quality.warnings` |
+| 资金 | 大单流入和流出 | `capital_flow.ratio`、`samples`、`percentile`、`basis` |
+| 波动率 | ATM IV 与同期限 HV | `volatility_score`、`volatility.iv_hv_ratio` |
+| 风险扣分 | 财报与大盘 | `event_risk_score`、`applied_penalty` |
+| 综合信号 | 方向分减去实际扣分 | `composite_score`、`signal` |
+| 校准 | 训练期因子与随后标的收益的分组相关性 | `calibration`、模型文件内的 `valid_from` 和 `profiles` |
+
+`analyze_buy_sell.py` 与 `scan_watchlist.py --full` 可用 `--record` 保留当天收盘观测。
+`signal_history.py` 按股票和交易日去重，`signal_model.py` 负责共用的方向分及权重选择。
+完整扫描的 `score_quality` 对应单票的 `data_quality`，`dashboard_error_count` 与扫描失败数分别统计。
+
+`backtest_signals.py` 默认从 `kline --period day --adjust forward` 逐日复算技术分。
+`--mode dashboard` 读取本地 SQLite 中当日保存的因子，`--input` 可从 JSON 完全离线运行。
+`capital --flow` 只提供日内序列，不能恢复过往每天的收盘资金快照。无历史时不回填当前值。
+`--calibrate` 在样本外与基础权重做对照。详见 [输入结构、验证结果与限制](../docs/feat-2026-12-12-v080.md)。
+
 ## 模块⑨:入场纪律检查器 check_entry_rules.py（28条军规，0.6.0口径）
 
 数据源:`kline --adjust forward`(260根) + finance-calendar(财报距离) +

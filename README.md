@@ -1,4 +1,4 @@
-# LongBridge Enhance Skill (longbridge-pro) · 0.7.2
+# LongBridge Enhance Skill (longbridge-pro) · 0.8.0
 
 **[English](README.md)** | [中文](README.zh-CN.md)
 
@@ -20,6 +20,23 @@
 ## What this is
 
 The official `longbridge` skill series gives you **raw data** (option chains, quotes, fundamentals) via the Longbridge CLI. This enhancement skill adds the **compute and fusion layer on top** — Black-Scholes pricing, Greeks, volatility analysis, strategy P&L, anomaly scoring, capital-flow analytics, a full technical-indicator suite, valuation percentiles, analyst consensus, intraday VWAP/order-book/tick analytics, and a five-directional-input dashboard with separate event risk — none of which the raw CLI provides.
+
+## Changes in 0.8.0
+
+The dashboard now reports direction, relative volatility pricing and event risk
+separately. Capital flow uses the stock's own prior closes once 20 observations
+are available. Until then, a continuous score preserves the size of imbalances.
+
+```bash
+python scripts/decision/scan_watchlist.py NVDA.US TSM.US MSFT.US --full --sort direction
+python scripts/decision/backtest_signals.py NVDA.US TSM.US MSFT.US --horizons 1,5,10,20
+```
+
+The default backtest recomputes technical scores from adjusted daily bars.
+For dashboard replay, use `--record` on the dashboard or full scanner after each
+close. Signal snapshots stay in `~/.lbr_signal_history` by default. The replay
+uses those snapshots and never fills past dates with current data. See the
+[0.8.0 guide and holdout results](docs/feat-2026-12-12-v080.md) (Chinese).
 
 ## Changes in 0.7.2
 
@@ -130,8 +147,16 @@ Valuation percentiles use the current multiple. Missing and nonpositive values r
 
 ### 🎯 Module ⑨: Buy/sell decision dashboard + entry discipline checker
 
-- **Directional score** — technical 30, valuation 15, capital flow 20, US options 10, analysts 15. A signal requires technicals and at least 60 points of observed weight.
-- **Event risk** — earnings within seven days can reduce a bullish score by up to seven points, stopping at neutral. Event risk is separate from directional coverage.
+- **Directional score** uses technicals (30), valuation (15), capital flow (20),
+  US option volume P/C (10) and analysts (15). Technicals and at least 60 points
+  of base weight must be available, even with a custom model.
+- **Relative volatility** compares IV with tenor-matched HV. A high score means
+  relatively expensive implied volatility. It has no directional weight.
+- **Event risk** combines earnings and market conditions. It reduces bullish
+  scores by up to 15 points, with a floor of 50.
+- **Backtesting** supports offline JSON input, next-open entry, trading costs,
+  non-overlapping trades per symbol and separate training and holdout reports.
+  Optional calibration fits weights on training data only.
 - Insider/13F/fund-holder signals available as additional independent context
 - **Entry discipline checker (28 rules)** — `check_entry_rules.py` encodes a personal trading
   checklist: 12 no-buy rules in downtrends (D1–D12), 6 no-buy rules in uptrends (U1–U6),
@@ -151,7 +176,7 @@ Valuation percentiles use the current multiple. Missing and nonpositive values r
 ## Requirements
 
 - **Longbridge CLI** installed and authenticated (`longbridge auth login`)
-- **Python 3.8+** with the standard library. The 0.7.2 offline test suite passed
+- **Python 3.8+** with the standard library. The 0.8.0 offline test suite passed
   on Python 3.8.10 and 3.13.15 on Windows.
 - Options module needs **OPRA options market data** permission (all other modules only need stock quotes)
 
@@ -257,9 +282,10 @@ For the full mapping (Futu↔Longbridge options, plus new modules CLI field map)
 
 ## Verification
 
-Version 0.7.2 passed all 535 offline tests on both Python versions, including
-43 new regression tests. Directional weights and setup rules remain unverified
-against out-of-sample returns.
+Version 0.8.0 passed all 583 offline tests on both Python versions, including
+48 new regression tests. The three-stock holdout study covers technical signals
+only. Dashboard calibration was tested with synthetic snapshots. Its performance
+and the entry rules still need evaluation on real historical observations.
 
 - Black-Scholes: tested positive-input cases satisfy put-call parity and finite-difference sensitivities within floating-point tolerances; deterministic limits and undefined payoff kinks have separate regressions
 - Historical Volatility: matches `statistics.stdev` to floating-point precision
