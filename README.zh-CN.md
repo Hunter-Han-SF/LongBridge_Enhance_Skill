@@ -1,4 +1,4 @@
-# LongBridge Enhance Skill (longbridge-pro) · 0.7.1
+# LongBridge Enhance Skill (longbridge-pro) · 0.7.2
 
 [English](README.md) | **[中文](README.zh-CN.md)**
 
@@ -18,6 +18,14 @@
 
 官方的 `longbridge` skill 系列通过 Longbridge CLI 提供**原始数据**(期权链、行情、基本面)。本增强 skill 在其之上叠加了**计算与融合层** —— Black-Scholes 定价、希腊值、波动率分析、策略损益、异动打分、资金流分析、一键市场简报等 CLI 本身不提供的能力。
 
+## 0.7.2 更新
+
+IV 按美股交易日采集，收盘后可更新当天盘中样本。HV30 需要 31 个连续收盘价。期权链仅有代码时按批补报价，财务健康支持英文毛利率和负债科目。
+
+指定日期的分时数据缺失时，VWAP 可由同日分钟 K 重算。输出分别标明字段有效率、时间完整率和成交量对账比。
+最新日 K 无效时暂停技术信号和评分，52 周数据不足时只展示实际区间。
+详见 [0.7.2 数据质量与验证记录](docs/fixes-2026-12-12-v072.md)。
+
 ## 0.7.1 更新
 
 风险定仓拒绝零额度，建议股数向下取整至整手。手动资金 `--capital` 请按币种分别扫描。`--use-account` 按币种查询净资产。无法确认资金或每手股数时，保留分析并暂停对应定仓。`--full --json` 并行扫描输出一份 JSON。
@@ -32,7 +40,10 @@
 - **单合约报价** — 服务端原生 Greeks 优先(calc-index,含 OI),Black-Scholes 回退
 - **IV vs HV** — 隐含波动率(期权链)对比历史波动率(K 线自算)
 - **波动率微笑与偏度** — 各行权价 IV 曲线 + Put 偏度
-- **IV Rank 与 IV Percentile** — 采集恒定 30 日 ATM IV，以总方差作期限插值（支持多股/`--watchlist`/`--positions` 批量采集、`LBR_IV_HISTORY_DIR` 目录定制及问股时每日静默补录）。默认至少 20 个可比观测日，不足时提供 1 年滚动 `HV30` 冷启动过渡分位（`hv_52w_proxy`，`--strict` 可关闭）与 `VRP`；旧口径记录保留但不参与计算
+- **IV Rank 与 IV Percentile** — 恒定 30 日 ATM IV 采用总方差插值。
+  支持 `--watchlist`、`--positions` 和 `LBR_IV_HISTORY_DIR`。
+  默认至少 20 个可比交易日，不足时提供最多 252 个滚动 HV30 样本的代理参考和 VRP。
+  `--strict` 可禁用代理。
 - **行权概率 / 组合希腊值 / 到期损益 / 11 种标准策略** — `--delta` 选核心腿，显式 `--width` 要求精确匹配。`--check-liquidity` 要求每条期权腿 OI 至少 100 张且成交量大于零。`--with-pnl` 提供损益和模型胜率。
 - **Put/Call Wall** — 真实 OI 墙(calc-index,成交量回退),判断支撑/阻力
 - **Expected Move** — 分列现价 ± 跨式权利金、行权价 ± 权利金的到期盈亏平衡、`S × IV × √T` 的模型波动尺度。
@@ -128,7 +139,7 @@
 ## 环境要求
 
 - **Longbridge CLI** 已安装并登录(`longbridge auth login`)
-- **Python 3.8+**，仅需标准库。0.7.1 的离线测试已在 Windows 的 Python 3.8.10 和 3.13.15 上通过。
+- **Python 3.8+**，仅需标准库。0.7.2 的离线测试已在 Windows 的 Python 3.8.10 和 3.13.15 上通过。
 - 期权模块需开通 **OPRA 美股期权行情**权限(模块②–⑤不需要)
 
 ## 安装
@@ -237,7 +248,7 @@ python -m unittest discover -s tests -v
 
 ## 计算验证
 
-0.7.1 在两个 Python 版本上分别通过全部 492 项离线测试，含本版新增的 29 项回归。方向权重和候选形态为启发式，未经样本外收益验证。
+0.7.2 在两个 Python 版本上分别通过全部 535 项离线测试，含本版新增的 43 项回归。方向权重和候选形态为启发式，未经样本外收益验证。
 
 - Black-Scholes：测试中的正值输入满足浮点容差内的看涨看跌平价及有限差分约束；确定性极限和不可微折点有独立回归
 - 历史波动率:与 `statistics.stdev` 一致到浮点精度

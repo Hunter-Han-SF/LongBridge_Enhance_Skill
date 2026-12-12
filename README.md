@@ -1,4 +1,4 @@
-# LongBridge Enhance Skill (longbridge-pro) · 0.7.1
+# LongBridge Enhance Skill (longbridge-pro) · 0.7.2
 
 **[English](README.md)** | [中文](README.zh-CN.md)
 
@@ -21,6 +21,19 @@
 
 The official `longbridge` skill series gives you **raw data** (option chains, quotes, fundamentals) via the Longbridge CLI. This enhancement skill adds the **compute and fusion layer on top** — Black-Scholes pricing, Greeks, volatility analysis, strategy P&L, anomaly scoring, capital-flow analytics, a full technical-indicator suite, valuation percentiles, analyst consensus, intraday VWAP/order-book/tick analytics, and a five-directional-input dashboard with separate event risk — none of which the raw CLI provides.
 
+## Changes in 0.7.2
+
+IV history now follows US trading days and can refresh an intraday observation
+after the close. HV30 requires 31 consecutive closing prices. The option chain
+uses batched quotes for missing fields, and financial health recognizes English
+gross margin and liabilities labels.
+
+Historical VWAP can use same-day minute bars when intraday data is unavailable.
+Results show field validity, minute coverage and the ratio of minute volume to
+daily volume separately. An invalid final daily bar suspends technical signals
+and scoring. Short histories report their actual range. See the
+[0.7.2 validation record](docs/fixes-2026-12-12-v072.md) (Chinese).
+
 ## Changes in 0.7.1
 
 Position sizing rejects zero risk limits and rounds shares down to the trading lot. For a mixed-currency scan, run `--capital` separately for each currency. `--use-account` requests net assets in each currency. A missing balance or unverified lot size suspends sizing for the affected symbol. Parallel `--full --json` scans produce a single JSON document.
@@ -35,7 +48,10 @@ Valuation percentiles use the current multiple. Missing and nonpositive values r
 - **Single-contract quote** — native server Greeks first (calc-index, incl. OI), Black-Scholes fallback
 - **IV vs HV** — implied vol (from chain) vs historical vol (from K-line)
 - **Volatility smile & skew** — per-strike IV curve + put skew
-- **IV Rank & IV Percentile** — from locally collected constant 30-day ATM IV (`get_iv_history.py`, with `--watchlist`/`--positions` batch capture, `LBR_IV_HISTORY_DIR`, and silent daily capture inside option/dashboard queries). When fewer than 20 comparable observations exist, a 1-year rolling `HV30` cold-start proxy (`hv_52w_proxy`, disabled by `--strict`) is provided alongside `VRP`; legacy records are retained and excluded
+- **IV Rank & IV Percentile** — constant 30-day ATM IV collected locally, with
+  `--watchlist`, `--positions` and `LBR_IV_HISTORY_DIR`. With fewer than 20
+  comparable trading days, the optional `hv_52w_proxy` uses up to 252 rolling
+  HV30 samples and reports VRP. Use `--strict` to disable the proxy.
 - **Exercise probability / Portfolio Greeks / Expiration P&L / 11 strategies** — `--delta` selects core legs and an explicit `--width` requires an exact match. `--check-liquidity` requires OI of at least 100 and positive volume for each option leg. `--with-pnl` includes credit, ROR and BS POP.
 - **Put/Call Wall** — real-OI walls (calc-index, volume fallback) as support/resistance
 - **Gamma Exposure (GEX)** — OI-weighted gamma and interpolated zero crossings under a Call-positive, Put-negative positioning assumption. OI provides no observed dealer net position
@@ -135,7 +151,8 @@ Valuation percentiles use the current multiple. Missing and nonpositive values r
 ## Requirements
 
 - **Longbridge CLI** installed and authenticated (`longbridge auth login`)
-- **Python 3.8+** with the standard library. The 0.7.1 offline test suite passed on Python 3.8.10 and 3.13.15 on Windows.
+- **Python 3.8+** with the standard library. The 0.7.2 offline test suite passed
+  on Python 3.8.10 and 3.13.15 on Windows.
 - Options module needs **OPRA options market data** permission (all other modules only need stock quotes)
 
 ## Installation
@@ -240,7 +257,9 @@ For the full mapping (Futu↔Longbridge options, plus new modules CLI field map)
 
 ## Verification
 
-Version 0.7.1 passed 492 offline tests on both supported test runtimes, including 29 new regressions. Directional weights and setup rules remain unverified against out-of-sample returns.
+Version 0.7.2 passed all 535 offline tests on both Python versions, including
+43 new regression tests. Directional weights and setup rules remain unverified
+against out-of-sample returns.
 
 - Black-Scholes: tested positive-input cases satisfy put-call parity and finite-difference sensitivities within floating-point tolerances; deterministic limits and undefined payoff kinks have separate regressions
 - Historical Volatility: matches `statistics.stdev` to floating-point precision
