@@ -100,7 +100,7 @@ Delta 近似: P(ITM) ≈ |delta|
 组合 Greek = Σ (单股 Greek × 方向 × 合约数量 × 100)
 方向: BUY=+1, SELL=-1
 ```
-- 仅汇总同标的；每张标准美股期权对应 100 股。STOCK 腿的数量 1 表示 100 股。若任一期权腿的 `theta_source` 为 `dead_zero` 或缺失，则不计入组合 theta 并将整组 theta 置为 `null`（`theta_valid: false`）。
+- 仅汇总同标的。标准美股期权每张对应 100 股，STOCK 腿的数量 1 表示 100 股。逐项汇总 Delta、Gamma、Theta、Vega、Rho。任一腿的某项无法取得或补算时，该项合计为 `null`。`theta_source=dead_zero` 也按无效 Theta 处理。
 - 实现见 `calc_option_greeks.py`
 
 ## 9. 到期损益
@@ -112,17 +112,12 @@ Delta 近似: P(ITM) ≈ |delta|
   sign: BUY=+1, SELL=-1
   100 = 美股期权每张对应股数
 
-组合净成本 = Σ (各腿 last price × sign × qty × 100)
+组合净成本 = Σ (各腿每股成本 × sign × qty × 100)
 到期损益 = 组合到期价值 - 净成本
 盈亏平衡 = 损益曲线过零点的价格
 ```
-- 仅支持同标的、同到期日；成本用各腿 last price 估算(非组合摆盘价)，不含费用或提前行权。
-- 各腿成本价(0.6.3):chain 只有最新成交价 `last`,没有买卖价;行权价当日无成交时 `last=0`
-  (实测 AAPL 2026-12-04 的 80 档里 16 档的 Call、4 档的 Put 为 0,且这些行的 IV 同为 0)。
-  `last=0` 不是零成本:依次取腿内的 `price`(手动指定)→ chain 的 `last`(>0)→ chain IV 反推的
-  BS 理论价(`--rate`,默认 0.045),都没有则报错。JSON `legs_detail[].price_source`
-  (manual / last / bs_from_iv)与 `estimated_legs` 标明估算的腿。0.6.3 之前零成交腿按 0 成本计入
-  (实盘:买 317.5C + 卖 350C 显示净收入 850、最大盈利 4100,而 317.5C 的内在价值是 36.57)。
+- 仅支持同标的、同到期日。各腿优先采用手动 `price`。未提供时，正股按现价，期权按有效成交价或链上 IV 的 BS 理论价计算。成本不含费用和提前行权。
+- 当日无成交的期权可能返回 `last=0`。只有 `last>0` 才能作为成交价。缺乏有效价格和估算参数时，脚本会提示补充手动价格。`legs_detail[].price_source` 标注 `manual`、`last` 或 `bs_from_iv`，`manual_legs` 和 `estimated_legs` 分别统计手动与模型定价的腿数。
 - 在 `S=0`、所有行权价拐点和最右区间斜率上解析计算全局极值和盈亏平衡点；绘图扫描不决定风险上限。零损益区间另用 `break_even_ranges` 表示。
 - 实现见 `calc_option_pnl.py`
 
@@ -135,12 +130,13 @@ Delta 近似: P(ITM) ≈ |delta|
 | OTM Put | nearest_strike(现价 × (1-otm_pct)) |
 | ITM Call | nearest_strike(现价 × (1-otm_pct)) |
 
-默认 otm_pct = 0.05(5%)。先限定 ITM/OTM 方向和严格行权价顺序，再选近邻；标准蝶式要求两翼等宽，无法组成时拒绝生成。实现见 `get_option_strategy.py`。
+默认 `otm_pct=0.05`。先限定 ITM/OTM 方向和行权价顺序，再选近邻。标准蝶式要求两翼等宽。显式 `--width` 要求实际各翼宽度均与指定值一致，无法组成时拒绝生成。`--check-liquidity` 要求每条期权腿 OI 至少 100 张且当日有成交。实现见 `get_option_strategy.py`。
 
 ## 11. 期权结构指标(v0.2+ 新增)
 
 ```
 跨式成本幅度 = (ATM call 价格 + ATM put 价格) / 现价
+跨式成本区间 = 现价 ± 跨式成本(每股，两腿价格均须为正)
 跨式到期盈亏平衡 = ATM 行权价 ± 跨式成本(每股)
 IV 模型标准差尺度: EM_iv = ATM IV × √T
 Risk Reversal(RR)= IV(25Δ Call) - IV(25Δ Put)     (25Δ 合约按 BS delta 定位)
@@ -156,7 +152,8 @@ Gamma Flip = GEX 异号交叉的插值价位(取离现价最近,自动扩域至 
   `calc_gex.py` / `calc_gamma_profile.py`;交叉验证见 new-modules-map.md
 - 跨式成本不是 1σ；IV 标准差尺度依赖模型，不能保证真实覆盖率。成本基于报价样本，未计交易成本。
 - GEX 的 Call 正/Put 负来自仓位方向假设，OI 本身不能证明做市商净仓位。当前正负看当前 GEX，翻转方向看交叉两侧符号。
-- Max Pain 仅是样本最低赔付价，不预测现价收敛；成交量回退是另一代理统计量。显式非标准合约排除，未知调整合约不可假定受支持。
+- Max Pain 默认使用该到期日全部标准合约。OI 不完整或全部为零时，若每档成交量双侧有效且有成交，可切换到标注的成交量代理。该值不预测价格收敛。
+- 单到期日 GEX 的正权重腿缺少 Gamma 且无法补算时，合计为 `null`。计算翻转点还要求每条持仓腿有同侧有效 IV。
 
 ## 12. 技术指标(v0.3+ 新增)
 

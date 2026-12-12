@@ -33,10 +33,11 @@ OBV(20期回归斜率)/MFI/量比/ROC/Williams %R/CCI/唐奇安/52周位置/最�
 
 ### `valuation` — 估值分析(5年历史 + 同行)
 
-返回 `{overview, history, layouts, peers, stocks}`:
-- `overview.metrics.{pe,...}.circle`:当前值;`desc`:AI 摘要(HTML)
-- `history.metrics.{pe}.list`:约 5 年季度序列 `[{timestamp, value}]`,另有 `median/high/low`
-- `peers.pe.list`:同行 `[{counter_id, name, value}]`(按估值降序)+ `industry_median`
+接口返回 `overview`、`history`、`layouts`、`peers` 和 `stocks`。
+
+- 当前倍数优先取 `overview.metrics.<指标>.metric`，如 `22.90x`。2026-12-11 的实测中，`overview.metrics.pe.circle` 为股价。兼容旧响应时，仅在 `metric` 缺省时使用 `history.metrics.<指标>.circle`。
+- `history.metrics.<指标>.list` 提供 `timestamp` 和 `value`。本次三只美股均返回 60 个月度样本。按实际正数样本计算分位和中位数。
+- `peers.pe.list` 提供同行预览，标的优先按 `symbol` 识别，兼容 `counter_id`。全行业排名和中位数取 `industry-valuation dist`。
 
 ⚠️ 美股常见只有 `pe` 一个 metric;部分标的才有 pb/ps。分位脚本按实际返回的 metric 处理。
 
@@ -287,10 +288,11 @@ longbridge calc-index MSFT260821C485000.US --fields oi,iv,delta,gamma,theta,vega
   尾缀 `.US`。`common.build_lbr_option_symbol()` 已封装
 - **支持一次传多个合约**(实测 ≥6 个),不存在的合约静默跳过(返回行数变少)
 - **iv 是百分比字符串**("22.40%"),`get_option_contract_metrics()` 已归一化为小数
-- 限频 10 次/秒;`get_chain_oi()` 默认只查现价 ±25%、离 ATM 最近 60 档(约 12 次调用),
-  并带进程级缓存
 
-据此升级(成交量仅作 OI 不可用时的回退,输出标注 weight_mode):
+从 0.7.1 起，`get_chain_oi()` 默认查询所选到期日的所有标准行权价，每批最多 10 份合约。限定 `near_atm_pct` 或 `max_strikes` 时，`truncated` 标明是否省略档位，`oi_coverage_pct` 的分母仍为全链合约数。相同批次及字段复用短时缓存，`LBR_CACHE_TTL=0` 可关闭。
+
+Max Pain、单到期日 GEX 与 Put/Call Wall 的 `weight_mode` 标明权重来源。成交量代理要求每档标准合约的 Call 和 Put 成交量均有效且全链有成交。缺失与零值分开处理。
+
 - **get_option_oi.py**:按行权价 OI 表 + P/C OI 比率(存量口径)+ OI 墙
 - **calc_max_pain.py**:真实 OI 加权
 - **calc_gex.py**:OI 加权 + 优先合约 IV / chain IV 按 BS 重算 gamma(服务端 calc-index 的 gamma 仅 3 位小数,仅在无 IV 时作兜底)
