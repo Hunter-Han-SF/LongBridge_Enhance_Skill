@@ -19,7 +19,7 @@ description: |
 license: MIT
 metadata:
   author: community
-  version: "0.7.0"
+  version: "0.7.1"
   risk_level: read_only
   requires_login: true
   default_install: true
@@ -62,6 +62,8 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 
 ## 能力边界(重要)
 
+0.7.1 的行为变化、回归用例和长桥行情复核见 [风险与计算修复记录](docs/fixes-2026-12-12-v071.md)。
+
 - **期权部分**:实现 A 档(原生)+ B 档(计算),不实现 C 档(期权逐笔异动/0DTE —— Longbridge 无数据源)。
   详见 [references/capability-map.md](references/capability-map.md)。
 - **新增模块**(异动/资金流/日历/情绪/技术/基本面/日内/决策/选股):加工 Longbridge CLI 原生数据 + 跨模块融合分析。
@@ -70,12 +72,11 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 ### 已知限制（历史接口观测与当前实现）
 
 0.6.0 已按离线回归验证本地计算；历史 CLI 样本不证明当前服务端契约。全部修复及升级注意事项见 [审计修复记录](docs/audit-fixes-2026-11-03.md)。0.6.1 修复 calc-index theta 死值（自动 BS 补算 + `theta_source` 溯源）及 chain 同行权价重复行，实证与设计见 [theta 死字段修复记录](docs/fixes-2026-11-10-theta-dead-field.md)。0.6.2 修复五项实盘验证的高优先级问题：chain 重复行权价改在 `get_option_chain` 入口统一合并(此前仅 get_option_quote 自保，其余按行权价取首个匹配行的脚本会随机拿到零值/垃圾值)、入场规则支撑阻力聚类(高低点分开、簇宽受限、按区间取止损与目标)、财务健康科目名的币种后缀匹配、IV/HV 期限对齐、分析师共识取最新快照与共识目标价，见 [0.6.2 修复记录](docs/fixes-2026-11-24-high-priority.md)。0.6.3 修复六项中优先级问题:盘中未收盘 K 线的成交量不再用于量比(技术指标、技术评分、入场规则)、期权到期损益的零成交腿不再按零成本、常规时段之外的现价取延长时段最新价并标注来源、半日市不再被 D12 当作休市日、美股空头成交占比不再套用港股阈值或参与仪表盘计分、盘口可见档位不足时不下结论,见 [0.6.3 修复记录](docs/fixes-2026-11-25-medium-priority.md)。0.6.4 修复低优先级审计项:GEX 改用合约 IV 的 BS gamma 优先(避免服务端 3 位小数把虚值腿舍入成 0)、组合 Greeks 传导 `theta_source` 拒绝 `dead_zero` 伪有利衰减、A/H 溢价日期改用港股时区、估值同行排名改取 `industry-valuation dist` 全行业数据、Put/Call 墙与剖面自适应间距、美股规则半日市 T 按 13:00 ET 收盘、温度档位统一为 70/50/30、异动榜涨跌幅百分比格式化,见 [0.6.4 修复记录](docs/fixes-2026-11-25-low-priority.md)。0.6.5 修复美股盘前实盘抽检（`AAPL.US`/`MSFT.US`/`BRK.B.US`）发现的四组问题:`get_trade_stats` 服务端 50 档截断防护与全样本买卖比、`get_option_volatility`/`analyze_buy_sell` 跳过尚无 IV 的新挂牌周链并统一前复权 HV、美股节假日与延长时段边界（`VWAP --session all`、异动打分延长时段涨跌幅、Expected Move/期限结构常规时段 ATM 对齐）、多点号代码与窄止损告警及选股器 `--count`,见 [0.6.5 实盘抽检修复记录](docs/fixes-2026-11-25-us-live-spotcheck.md)。0.6.6 新增大盘环境引擎 `get_market_regime.py`（`.VIX.US`+`SPY`/`QQQ`+3星Tier-1宏观）并接入买卖仪表盘/简报/入场军规，修复 `get_macro_calendar` 星级与日期，打通 `check_entry_rules` 的 `B8`/`D11`/`D6` 自动分诊及 `longbridge 0.32.0` 批量容错,见 [0.6.6 开发记录](docs/feat-2026-11-25-v066-regime-macro-autorules.md)。0.6.7 新增进程内只读 CLI TTL 缓存（默认 15s，`LBR_CACHE_TTL=0` 可关闭）与并发锁节流、批量自选股/持仓扫描器 `scan_watchlist.py`（`--fast`/`--full`），并为 `check_entry_rules.py` 与扫描器接入按单笔风险%与仓位上限算股数的风险定仓计算器（支持 `--capital` 与只读 `--use-account`）,见 [0.6.7 开发记录](docs/feat-2026-11-25-v067-scanner-cache-sizing.md)。0.7.0 新增期权卖方三策略（`BULL_PUT_SPREAD`/`BEAR_CALL_SPREAD`/`IRON_CONDOR`）、目标 Delta 选腿（`--delta`/`--width`）、批量 OI 流动性检视（`--check-liquidity`）与内联损益/胜率评估（`--with-pnl`），并接入问股每日静默自动记录 30D IV、`get_iv_history.py` 自选/持仓批量采集及 `calc_iv_rank`/`calc_iv_percentile` 1 年滚动 `HV30` 冷启动过渡与断档提示（`--strict` 可关）,见 [0.7.0 开发记录](docs/feat-2026-11-25-v070-option-sellers-iv-coldstart.md)。
-1. **`option quote` 单合约查询返回空** → 原生 Greeks/OI 改经 calc-index 按合约获取,Black-Scholes 作回退
+1. `option quote` 可用长桥合约代码查询。返回字段因权限、到期日和 CLI 版本而异。单合约脚本会结合 `calc-index`、链上数据和 BS 补算结果。
 2. **`option chain` 无法查历史** → IV Rank/Percentile 靠 `get_iv_history.py` 本地累积（问股顺手补录+自选批量），样本不足 20 天时默认以 1 年滚动 `HV30` 代理分位冷启动过渡（`--strict` 可要求严格历史）
 3. **仅支持美股 OPRA** → 港股/A 股期权数据可能为空(港股衍生品用 `warrant` 涡轮)
 4. **P/C 比率仅美股** → `option volume daily` 不支持港股
-5. ~~chain 无按行权价的 OI~~ → **已解决**:calc-index 可按合约查真实 OI + 原生 Greeks
-   (Wall/GEX/MaxPain/P-C OI 均已升级真 OI 口径,成交量仅作回退;注意 OI 逐合约查询有限频成本)
+5. `calc-index` 可按合约查询 OI 和原生 Greeks。Wall、单到期日 GEX 和 Max Pain 回退到成交量时，要求每档标准合约双侧成交量完整且全链有成交。持仓 P/C 只按 OI 计算。
 6. **broker-holding/brokers 仅港股** → 美股调用会优雅报错
 7. **short 数据 US/HK 字段不同** → 脚本按字段存在性自动识别市场;美股 `rate` 是 FINRA 空头成交量占比,含做市商对冲、各股常态水平不同(实测 17%~58%),只与自身此前均值比较,不套港股 40/25/10 阈值,也不参与仪表盘计分;空头持仓看 `--position`
 8. **盘口/逐笔为瞬时快照** → 休市时为最后快照,逐笔价格方向样本取决于时段;美股默认行情为 LV1,盘口只有买一/卖一(港股 LV2 为 10 档),买卖两侧不足 5 档时盘口脚本不给失衡结论、挂单墙和加权中枢
@@ -93,7 +94,7 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 ## 前提条件
 
 1. **longbridge CLI** 已安装并登录(`longbridge auth login`)
-2. **Python 3.8+ 语法目标**（无需 longport SDK）；0.6.0 实测 Python 3.13.15，尚未用 Python 3.8 解释器运行
+2. **Python 3.8+**，仅需标准库，无需 longport SDK。0.7.1 离线测试已在 Windows 的 Python 3.8.10 和 3.13.15 上通过。
 3. 期权模块需账户开通 **OPRA 期权行情权限**(其余模块不需要;基本面/日内/技术面仅需股票行情)
 
 环境检查:
@@ -141,13 +142,13 @@ python scripts/quote/get_option_expiration.py AAPL.US [--limit 10] [--json]
 python scripts/quote/get_option_oi.py MSFT.US [--date 2026-09-18] [--range 0.25] [--max-strikes 60] [--json]
 ```
 - 真实 OI 口径(calc-index 按合约批量查询):P/C OI 比率(存量持仓)、Put/Call OI 墙、原生 delta
-- ⚠️ 逐合约查询有限频成本:默认现价 ±25%、离 ATM 最近 60 档
+- 默认查该到期日的全部标准合约，调用次数随链长度增加。`--range` 或 `--max-strikes` 可限制查询。`strike_range`、`truncated`、`oi_coverage_pct` 分别给出行权价范围、是否省略档位、有效 OI 占全链合约的比例。`oi_contracts_missing` 只计算已查询合约的缺失数。任一侧缺失时持仓比为 `null`。
 
 #### 获取期权链(某到期日的所有行权价 + IV)
 ```bash
 python scripts/quote/get_option_chain.py AAPL.US --date 2026-09-18 [--near-atm 313] [--json]
 ```
-- 返回 strike / call_iv / put_iv / call_last / put_last / call_vol / put_vol
+- 部分到期日只返回行权价和合约代码。使用前检查 `call_iv`、`put_iv`、`call_last`、`put_last`、`call_vol`、`put_vol` 是否可用。
 - `--near-atm 313` 只显示现价 ±20% 范围
 
 #### 获取期权成交量与 P/C 比率
@@ -157,7 +158,7 @@ python scripts/quote/get_option_volume.py AAPL.US [--json]
 # 每日 P/C 比率时间序列(含持仓量)
 python scripts/quote/get_option_volume.py AAPL.US --daily --count 60 [--json]
 ```
-- ⚠️ 仅美股
+- 实时成交量 P/C 要求 Call 成交量大于零，Put 成交量可为零。缺任一侧时不计算比率。仅支持美股。
 
 #### 解析/构造 OCC 期权代码
 ```bash
@@ -173,7 +174,7 @@ python scripts/quote/get_option_quote.py AAPL.US 2026-08-14 315 CALL [--rate 0.0
 ```
 - Greeks 优先取 calc-index 服务端原生值(含该合约 OI),取不到时 Black-Scholes 计算
 - theta=/日, vega=/1%IV, rho=/1%rate
-- ⚠️ 服务端 calc-index 的 theta 恒为死值(-0.000,实测 2026-11):theta 自动用 BS 补算并标注(JSON 含 `theta_source`: server/bs_backfill/black_scholes/dead_zero),勿直接采信服务端 theta
+- `backfilled_greeks` 列出 BS 补算项，`missing_greeks` 标明不可用项。旧版 CLI 曾返回固定近零 Theta。`theta_source` 为 `dead_zero` 时原始值无效，组合汇总中该项为空。
 
 #### IV vs HV 波动率分析
 ```bash
@@ -239,7 +240,7 @@ python scripts/quote/calc_option_greeks.py legs.json
 python scripts/quote/calc_option_pnl.py '<JSON腿列表>' [--json]
 ```
 - 同标的、同到期日组合；按零价、行权价拐点和右尾斜率解析最大盈亏与盈亏平衡，扫描仅用于绘图。STOCK 数量1代表100股
-- 各腿成本价取 chain 的 last;行权价当日无成交时 last=0(不是免费期权,实测 AAPL 2026-12-04 的 80 档里有 16 档),依次改用腿内的 `"price"`(手动指定)或 chain IV 反推的 BS 理论价(`--rate`,默认 0.045),都没有则报错。`legs_detail[].price_source`(last / manual / bs_from_iv)和 `estimated_legs` 标明哪些腿是估算的
+- 正股和期权均优先使用腿内每股 `price`。未指定时，正股按现价起算，期权按有效成交价或链上 IV 的 BS 理论价起算。`legs_detail[].price_source` 标注 `manual`、`last` 或 `bs_from_iv`。`manual_legs` 和 `estimated_legs` 分别统计手动定价和模型估算。
 
 #### 生成标准策略腿(11 种 · 含卖方策略 / Delta 选腿 / 内联损益)
 ```bash
@@ -250,7 +251,9 @@ python scripts/quote/get_option_strategy.py AAPL.US 2026-12-18 IRON_CONDOR --del
 支持策略:`STRADDLE` / `STRANGLE` / `BULL_CALL_SPREAD` / `BEAR_PUT_SPREAD` /
 `BUTTERFLY` / `COLLAR` / `COVERED_CALL` / `CASH_SECURED_PUT` /
 `BULL_PUT_SPREAD` / `BEAR_CALL_SPREAD` / `IRON_CONDOR`
-- 支持 `--delta <0.02~0.49>`（零额外 API 开销按 BS |Δ| 选核心腿）与 `--width <美元翼宽>`；`--check-liquidity` 批量校验各腿 OI；`--with-pnl` 内联输出净权利金、最大盈亏、盈亏平衡点、ROR%、BS 理论胜率（POP%）与 BS 组合 Greeks。
+- `--delta <0.02~0.49>` 按 BS 绝对 Delta 选核心腿。显式 `--width` 要求实际价差精确匹配，无法满足时会报错。省略时按目标距离就近选择。各翼实际宽度见 `actual_widths`。
+- `--check-liquidity` 要求每条期权腿 OI 至少 100 张并且成交量大于零。零成交与成交量缺失分列。此检查无法验证买卖价差和可成交数量。
+- `--with-pnl` 内联输出净权利金、最大盈亏、盈亏平衡点、ROR%、BS 理论胜率（POP%）与 BS 组合 Greeks。
 - 方向与行权价严格受约束，标准蝶式要求等宽；无有效组合时直接报错。输出的 `legs` JSON 保持纯结构，仍可直接传给 `calc_option_greeks.py` 或 `calc_option_pnl.py`。
 
 #### Put/Call Wall(关键支撑/阻力,真实 OI 优先)
@@ -264,7 +267,7 @@ python scripts/quote/get_put_call_wall.py AAPL.US --date 2026-09-18 [--walls 3] 
 ```bash
 python scripts/quote/calc_gex.py AAPL.US --date 2026-09-18 [--rate 0.045] [--json]
 ```
-- 各 strike gamma × OI 加权(优先用合约 IV / chain IV 按 BS 重算,缺失 IV 时才以服务端 3 位小数原生 gamma 兜底;JSON `gamma_sources`),算净 GEX 和翻转点(剖面插值,无过零时如实报告)
+- 按各档的 Gamma 和持仓加权，优先采用同侧合约或链上的 IV 计算 BS Gamma，缺少 IV 时尝试原生 Gamma。`gamma_sources` 记录来源。有效权重腿的 Gamma 无法取得时，`total_gex` 为空。翻转点还要求每条持仓腿有可用的同侧 IV。
 
 #### Gamma Profile(跨到期日聚合剖面,旗舰)
 ```bash
@@ -458,7 +461,7 @@ python scripts/technical/run_quant_indicator.py AAPL.US custom --start 2026-01-0
 ```bash
 python scripts/fundamental/get_valuation_percentile.py AAPL.US [--json]
 ```
-- PE/PB 当前值处于历史百分位(<30% 便宜 / >70% 偏贵)+ 完整行业排名(`industry-valuation dist` 由低到高排名与行业中位数,不再把 `valuation.peers` 的少量预览条数充当行业总数)
+- 当前倍数优先取 `overview.metrics` 对应的 `metric`，来源和日期见 `current_source`、`as_of`。分位按低于当前倍数的正数历史样本占比计算。缺失或非正时暂停该项评分。行业排名取自 `industry-valuation dist`。
 
 #### 分析师共识 + 目标价 + EPS 预测
 ```bash
@@ -608,7 +611,7 @@ python scripts/quote/calc_risk_reversal.py AAPL.US [--date 2026-09-18] [--delta 
 ```bash
 python scripts/quote/calc_max_pain.py AAPL.US [--date 2026-09-18] [--json]
 ```
-- 给出使模型到期内在价值总额最低的候选结算价，优先使用 OI，成交量回退时明确标注。该结果不预测价格向此处收敛
+- 默认使用该到期日完整标准链的 OI 计算最低赔付价位。OI 不完整时会标明成交量代理或报告数据不足。此结果不预测价格收敛。
 
 #### 港股涡轮/权证(⚠️仅HK,模块①补位)
 ```bash
@@ -645,7 +648,7 @@ python scripts/decision/check_entry_rules.py TSLA.US --recent-stopout yes --fami
     --sector-top-decline no --prepost-move no --sector-breakout yes
 python scripts/decision/check_entry_rules.py --demo     # 离线自检,无需登录
 ```
-- **风险定仓计算器**：传入 `--capital <总资金>` 或 `--use-account`（只读 `assets` + `max-qty`）后，按 `min(总资金×risk_pct/(入场价-止损价), 总资金×max_pos_pct/入场价)` 并按市场每手股数取整直接给出建议买入股数、最大止损金额与购买力告警。
+- `--risk-pct` 和 `--max-pos-pct` 均以百分数表示，范围为 `(0, 100]`，默认分别为 1 和 20。风险预算与仓位上限分别换算为股数，取较小值后向下取整至整手。以 `--capital` 提供手动资金，或用 `--use-account` 只读查询净资产。单票账户模式还会查询可买上限。
 
 #### 自选股 / 持仓批量扫描器
 ```bash
@@ -653,7 +656,8 @@ python scripts/decision/scan_watchlist.py [--group 核心池] [--capital 50000] 
 python scripts/decision/scan_watchlist.py --positions --full --use-account
 python scripts/decision/scan_watchlist.py AAPL.US MSFT.US NVDA.US --only-setups
 ```
-- 采用「1 次批量 quote + 每市场 1 次 Regime + 受控并发线程 + `15s` 进程内只读 CLI 缓存（`LBR_CACHE_TTL=0` 可关）」，`--fast` 秒级扫全自选技术分/买点结构/止损盈亏比/财报，`--full` 叠加完整六维仪表盘评分。
+- `--fast` 扫描技术分、买点、止损盈亏比和财报。`--full` 增加仪表盘评分。并发扫描支持 `--json`，`--market CN` 包括 `.SH` 和 `.SZ`。`LBR_CACHE_TTL=0` 可关闭进程内行情缓存。
+- 手动资金按单一币种使用。扫描包含多个币种时，请分币种运行 `--capital`。`--use-account` 按币种分别查询净资产。资金或每手股数无法确认时，保留分析并在 `position_sizing.reason` 说明暂停原因。各标的建议独立计算，不能直接相加作为组合仓位。
 - 把纪律清单变成可执行判定:**下跌12不买(D1-D12) + 上涨6不买(U1-U6) +
   候选买点检查10条(B0-B9,含盈亏比闸门 B0 最低 1:1)**
 - 每条规则给出状态和证据；汇总区分不买、必要条件待确认、纪律通过和观望。形态匹配不能绕过未确认闸门

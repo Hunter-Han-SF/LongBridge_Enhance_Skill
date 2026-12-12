@@ -8,10 +8,8 @@
   - 到期价值曲线
 
 注:本脚本计算"到期损益"(到期时的内在价值),不含时间价值。
-    组合摆盘价(bid/ask)Longbridge 不提供,需用各腿 last price 估算净成本。
-    行权价当日无成交时 last=0(不是免费期权):依次改用腿内 "price"(手动指定,
-    如 {"price": 0.15})或 chain IV 反推的 BS 理论价(标注为估算),都没有则报错。
-    支持正股腿(type=STOCK,成本与到期价值直接用正股价),
+    各腿优先取手动 price。正股腿缺省按现价，期权腿缺省按有效成交价，
+    无成交才用链上 IV 反推 BS 理论价并标注估算。
     可直接分析 get_option_strategy.py 生成的 COLLAR / COVERED_CALL。
 
 用法:
@@ -43,10 +41,13 @@ from common import (  # noqa: E402
 
 
 def _load_legs(source: str) -> list[dict]:
-    if os.path.isfile(source):
-        with open(source, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return json.loads(source)
+    try:
+        if os.path.isfile(source):
+            with open(source, encoding="utf-8") as f:
+                return json.load(f)
+        return json.loads(source)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取组合腿 JSON，{exc}") from exc
 
 
 def _intrinsic(S: float, strike: float, cp: str) -> float:
@@ -117,44 +118,51 @@ def analyze_pnl(
     if not price:
         raise ValueError(f"无法获取 {underlying} 现价")
 
-    # 各腿成本/收入:成交价 last → 腿内 price → chain IV 的 BS 估算(见 _resolve_leg_price)
+    # 显式 price 优先。正股未指定成本时，从当前股价起算损益。
     if chain is None:
-        chain = get_option_chain(underlying, expiry)
+        chain = get_option_chain(underlying, expiry) if any(
+            leg.get('price') is None and str(leg['type']).upper() in ('CALL', 'PUT', 'C', 'P') for leg in legs
+        ) else []
     sign_map = {"BUY": 1, "SELL": -1}
 
     leg_costs = []
     raw_costs = []
     payoff_legs = []
     for leg in legs:
-        strike = float(leg["strike"])
         ot = str(leg["type"]).upper()
         is_stock = ot in ("STOCK", "SHARE", "UNDERLYING")
+        strike = 0.0 if is_stock else to_float(leg.get('strike'))
         cp = "C" if ot in ("CALL", "C") else "P"
-        action = leg.get("action", "BUY").upper()
-        qty = float(leg.get("quantity", 1))
+        action = str(leg.get('action', 'BUY')).upper()
+        qty = to_float(leg.get('quantity', 1))
+        if action not in sign_map:
+            raise ValueError('组合腿动作必须为 BUY 或 SELL')
         sign = sign_map[action]
-        if not math.isfinite(qty) or qty <= 0:
+        if qty is None or qty <= 0:
             raise ValueError("组合腿数量必须为有限正数")
-        if not is_stock and (ot not in ("CALL", "C", "PUT", "P")
-                             or not math.isfinite(strike) or strike <= 0):
+        if strike is None or (not is_stock and (ot not in ('CALL', 'C', 'PUT', 'P') or strike <= 0)):
             raise ValueError("期权腿需要有效的类型和行权价")
         payoff_legs.append((strike, "STOCK" if is_stock else cp, sign * qty * 100))
 
         if is_stock:
-            # 正股腿:成本与到期价值都直接用正股价(每手 100 股)
-            last = price
+            manual = leg.get("price") is not None
+            last = to_float(leg["price"]) if manual else price
+            if last is None or last < 0:
+                raise ValueError("正股腿 price 必须为非负有限数")
             cost = last * sign * qty * 100
             raw_costs.append(cost)
-            leg_costs.append({"leg": f"{action} {qty}× 正股 @{last:.2f}",
-                              "last": last, "cost": round(cost, 2), "price_source": "last"})
+            tag = "手动成本" if manual else "现价"
+            leg_costs.append({"leg": f"{action} {qty}× 正股 ({tag}) @{last:.2f}",
+                              "last": last, "cost": round(cost, 2),
+                              "price_source": "manual" if manual else "last"})
             continue
 
         last_key = "call_last" if cp == "C" else "put_last"
         iv_key = "call_iv" if cp == "C" else "put_iv"
         row = next((r for r in chain
                     if r.get("standard") is not False
-                    and to_float(r.get("strike")) is not None
-                    and abs(to_float(r.get("strike")) - strike) < 0.001), None)
+                    and (s := to_float(r.get("strike"))) is not None
+                    and abs(s - strike) < 0.001), None)
         last, source = _resolve_leg_price(row, last_key, iv_key, leg, price, strike, cp,
                                           expiry, rate)
         cost = last * sign * qty * 100  # 美股期权每张 100 股
@@ -176,9 +184,11 @@ def analyze_pnl(
     values = [payoff(knot) for knot in knots]
     tail_slope = math.fsum(weight for _, cp, weight in payoff_legs if cp in ("C", "STOCK"))
     tolerance = 1e-9
-    roots = {k for k, v in zip(knots, values) if abs(v) <= tolerance}
+    roots = {knots[i] for i, value in enumerate(values) if abs(value) <= tolerance}
     flat_ranges = []
-    for a, b, va, vb in zip(knots, knots[1:], values, values[1:]):
+    for i in range(len(knots) - 1):
+        a, b = knots[i], knots[i + 1]
+        va, vb = values[i], values[i + 1]
         if abs(va) <= tolerance and abs(vb) <= tolerance:
             flat_ranges.append([a, b])
         elif (va < -tolerance and vb > tolerance) or (va > tolerance and vb < -tolerance):
@@ -202,9 +212,10 @@ def analyze_pnl(
         "expiry": expiry,
         "underlying_price": price,
         "underlying_price_source": get_underlying_price_info(underlying),
-        "cost_basis": ("各腿成本价: chain 的 last;last 无成交时依次用腿内 price(手动指定)、"
-                       "chain IV 的 BS 估算,见 legs_detail.price_source"),
-        "estimated_legs": sum(1 for lc in leg_costs if lc["price_source"] != "last"),
+        "cost_basis": ("各腿优先用手动 price。缺省时正股按现价，期权按成交价或 BS 估算。"
+                       "来源见 legs_detail.price_source"),
+        "manual_legs": sum(lc["price_source"] == "manual" for lc in leg_costs),
+        "estimated_legs": sum(lc["price_source"] == "bs_from_iv" for lc in leg_costs),
         "total_cost": round(total_cost, 2),
         "cost_per_share": round(total_cost / 100, 4),
         "net_credit": total_cost < 0,  # 净收入(卖方策略)
@@ -214,9 +225,7 @@ def analyze_pnl(
         "max_loss": f"{round(max_loss, 2)} (有限)" if is_loss_capped else "未封顶",
         "legs_detail": leg_costs,
         "curve_points": len(curve),
-        "note": "到期损益(基于各腿 last price 估算成本,不含时间价值/组合摆盘价;"
-                "最大盈亏覆盖所有非负结算价。last=0(当日无成交)不算免费期权:"
-                "依次改用腿内 price 或 BS 估算,见 legs_detail.price_source)",
+        "note": "到期损益覆盖所有非负结算价，不含时间价值、手续费及组合报价滑点。正股每手 100 股。",
     }
 
     if output_json:
@@ -236,7 +245,7 @@ def analyze_pnl(
     if result["estimated_legs"]:
         print(f"  ⚠️ {result['estimated_legs']} 腿无当日成交价(不是免费期权),成本为估算值,"
               f"损益数字仅供参考")
-    print(f"  各腿: ")
+    print("  各腿: ")
     for lc in leg_costs:
         print(f"    {lc['leg']}  价={lc['last']}  成本={lc['cost']}")
     return result

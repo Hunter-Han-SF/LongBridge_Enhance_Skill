@@ -1,8 +1,5 @@
-"""Max Pain(最大痛点)——期权到期时让买方整体损失最大的行权价。
-
-理论: 做市商/卖方的对冲行为倾向于把价格"拉"向 Max Pain 价位
-  (该价位上所有 Call+Put 的内在价值赔付总和最小)。
-该值是所分析样本中的最低赔付价位。
+"""Max Pain(最大痛点)为样本中全部 Call 和 Put 到期内在价值总和最低的行权价。
+该值不预测结算价。
 
 权重口径(自动选择):
   ✅ 优先 **真实 OI**(calc-index 按合约逐个查询,存量持仓口径,与主流 Max Pain 一致)
@@ -26,12 +23,11 @@ from common import (  # noqa: E402
     get_option_expirations,
     get_underlying_price,
     get_underlying_price_info,
+    option_volume_weights,
     price_source_note,
-    is_empty,
     print_display_table,
     print_error,
     print_json,
-    to_float,
 )
 
 
@@ -51,21 +47,10 @@ def analyze(symbol: str, date: str | None = None, output_json: bool = False) -> 
     oi_data = get_chain_oi(symbol, date)
     if oi_data.get("oi_mode"):
         for s, v in sorted(oi_data["strikes"].items()):
-            if v["call_oi"] or v["put_oi"]:
-                weights.append((s, float(v["call_oi"]), float(v["put_oi"])))
+            weights.append((s, float(v["call_oi"]), float(v["put_oi"])))
         mode = "oi"
-    if mode == "volume":
-        chain = get_option_chain(symbol, date)
-        if is_empty(chain):
-            raise ValueError(f"{symbol} 在 {date} 无期权链")
-        for r in chain:
-            if r.get("standard") is False:
-                continue
-            s = to_float(r.get("strike"))
-            cv = to_float(r.get("call_vol"), 0) or 0
-            pv = to_float(r.get("put_vol"), 0) or 0
-            if s and (cv > 0 or pv > 0):
-                weights.append((s, cv, pv))
+    else:
+        weights.extend(option_volume_weights(get_option_chain(symbol, date)))
     if not weights:
         raise ValueError("链上无有效权重数据(OI 与成交量均为空)")
 
@@ -92,6 +77,12 @@ def analyze(symbol: str, date: str | None = None, output_json: bool = False) -> 
         "underlying_price": price,
         "underlying_price_source": get_underlying_price_info(symbol),
         "weight_mode": mode,
+        "strike_range": [candidates[0], candidates[-1]],
+        "truncated": oi_data.get("truncated", False),
+        "strikes_total": oi_data.get("strikes_total"),
+        "oi_contracts_valid": oi_data.get("oi_contracts_valid"),
+        "oi_contracts_missing": oi_data.get("oi_contracts_missing"),
+        "oi_coverage_pct": oi_data.get("oi_coverage_pct"),
         "max_pain": max_pain,
         "distance_pct": round(dist_pct, 2),
         "total_payout_at_max_pain": round(min_row["total_payout"], 0),
@@ -108,6 +99,8 @@ def analyze(symbol: str, date: str | None = None, output_json: bool = False) -> 
     print(f"{symbol} Max Pain(到期 {date},现价 {price}{price_source_note(symbol)})")
     print(f"  权重口径: {'✅ ' + '真实 OI' if mode == 'oi' else '⚠️ 成交量近似(回退)'}"
           f"({len(weights)} 档行权价)")
+    if oi_data.get("oi_contracts_missing"):
+        print(f"  OI 缺失 {oi_data['oi_contracts_missing']} 份合约，以下结果仅为成交量代理")
     print(f"  Max Pain 行权价: {max_pain}(距现价 {dist_pct:+.2f}%)")
     print(f"  样本中赔付最低的3个价位: "
           f"{' / '.join(str(r['settle']) for r in sorted_by_payout)}")

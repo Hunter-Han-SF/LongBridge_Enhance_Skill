@@ -14,8 +14,15 @@ import io
 import os
 import sys
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from unittest.mock import patch
+
+try:
+    from datetime import UTC
+except ImportError:  # Python 3.8–3.10
+    from datetime import timedelta, timezone
+
+    UTC = timezone(timedelta(0))
 
 _HERE = os.path.dirname(__file__)
 _SCRIPTS = os.path.normpath(os.path.join(_HERE, "..", "scripts"))
@@ -23,16 +30,16 @@ for _sub in ("", "calendar", "quote", "fundamental", "technical",
              "intraday", "sentiment", "decision"):
     sys.path.insert(0, os.path.join(_SCRIPTS, _sub))
 
+import calc_gex as cgex  # noqa: E402
 import common  # noqa: E402
+import daily_briefing as dbf  # noqa: E402
 import get_dividend_quality as gdq  # noqa: E402
 import get_ipo_listings as gip  # noqa: E402
-import get_option_quote as goq  # noqa: E402
 import get_iv_history as gih  # noqa: E402
-import calc_gex as cgex  # noqa: E402
-import indicators as ind  # noqa: E402
+import get_option_quote as goq  # noqa: E402
 import get_orderbook_pressure as gob  # noqa: E402
 import get_vwap_analysis as gva  # noqa: E402
-import daily_briefing as dbf  # noqa: E402
+import indicators as ind  # noqa: E402
 
 
 class TestDividendTtmWindow(unittest.TestCase):
@@ -80,7 +87,7 @@ class TestIpoMarketTimezone(unittest.TestCase):
             date(2026, 9, 30))
         # 旧口径(UTC)确实提前一天 —— 回归锚点
         self.assertEqual(
-            datetime.fromtimestamp(self._HK_STAMP, tz=timezone.utc).date(),
+            datetime.fromtimestamp(self._HK_STAMP, tz=UTC).date(),
             date(2026, 9, 29))
 
     def test_us_stamp_parses_ny_date(self):
@@ -91,7 +98,7 @@ class TestIpoMarketTimezone(unittest.TestCase):
                     date(2026, 9, 30))
 
     def test_unknown_market_defaults_utc(self):
-        self.assertIs(gip._market_tz("jp"), timezone.utc)
+        self.assertIs(gip._market_tz("jp"), UTC)
 
     def test_days_until_uses_passed_tz(self):
         # 两侧行为不依赖测试运行日期:仅验证带 tz 调用可正常出值
@@ -115,8 +122,8 @@ class TestNativeGreeksPartialPrint(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 r = goq.get_quote("X.US", "2027-01-15", 100.0, "CALL")
             self.assertEqual(r["greeks_source"], "native")
-            self.assertEqual(r["greeks"]["gamma"], 0.0)
-            self.assertIn("gamma = 0.0000", buf.getvalue())
+            self.assertIsNone(r["greeks"]["gamma"])
+            self.assertIn("gamma = N/A", buf.getvalue())
         finally:
             (goq.run_cli, goq.get_option_chain, goq.get_underlying_price,
              goq.get_option_contract_metrics) = orig
@@ -143,6 +150,8 @@ class TestAtmIvNearestStrike(unittest.TestCase):
             gih.get_underlying_price = lambda s: 101.0
             with patch.object(gih, "days_to_years", return_value=30/365):
                 iv, meta = gih.get_current_atm_iv("X.US")
+            if meta is None or iv is None:
+                self.fail('应取得有效 ATM IV 和来源')
             self.assertEqual(meta["source_expiries"][0]["strike"], 100.0)
             self.assertAlmostEqual(iv, (0.30 + 0.28) / 2, places=6)
         finally:
@@ -165,7 +174,7 @@ class TestAtmIvNearestStrike(unittest.TestCase):
 
 class TestGexIvFallbackBySide(unittest.TestCase):
     """put 侧原生 gamma 与 put_iv 同时缺失时,回退只能用 put 侧 IV(旧代码
-    硬编码 call_iv,偏斜下失真;chain 无 put_iv 时应得 0 而非借用 call IV)。"""
+    硬编码 call_iv,偏斜下失真)。缺少 put_iv 且无原生 gamma 时暂停合计。"""
 
     def test_put_side_never_borrows_call_iv(self):
         orig = (cgex.get_underlying_price, cgex.get_option_chain, cgex.get_chain_oi)
@@ -177,10 +186,14 @@ class TestGexIvFallbackBySide(unittest.TestCase):
                 "strikes": {100.0: {"call_oi": 10, "put_oi": 10,
                                     "call_gamma": None, "put_gamma": None,
                                     "call_iv": 0.30, "put_iv": None}}}
-            r = cgex.calc_gex("X.US", "2027-06-18", output_json=True)
+            with patch.object(cgex, 'days_to_years', return_value=.2):
+                r = cgex.calc_gex("X.US", "2027-06-18", output_json=True)
             row = r["per_strike"][0]
-            self.assertGreater(row["call_gamma"], 0.0)   # call 侧用 call_iv
-            self.assertEqual(row["put_gamma"], 0.0)      # put 侧不得借用 call_iv
+            self.assertGreater(row["call_gamma"], 0.0)
+            self.assertIsNone(row['put_gamma'])
+            self.assertIsNone(row['net_gex'])
+            self.assertIsNone(r['total_gex'])
+            self.assertIsNone(r['zero_gamma_level'])
             self.assertEqual(r["weight_mode"], "oi")
         finally:
             (cgex.get_underlying_price, cgex.get_option_chain,
@@ -193,7 +206,8 @@ class TestDailyReturnsContract(unittest.TestCase):
     def test_zero_and_none_keep_length(self):
         self.assertEqual(len(ind.daily_returns([100.0, 0.0, 101.0, 102.0])), 3)
         self.assertEqual(ind.daily_returns([100.0, 0.0, 101.0, 102.0])[1], 0.0)
-        self.assertEqual(len(ind.daily_returns([100.0, None, 102.0])), 2)
+        dirty_closes: list = [100.0, None, 102.0]
+        self.assertEqual(len(ind.daily_returns(dirty_closes)), 2)
         # 正常序列不受影响
         self.assertAlmostEqual(ind.daily_returns([100.0, 110.0])[0], 0.1, places=9)
 

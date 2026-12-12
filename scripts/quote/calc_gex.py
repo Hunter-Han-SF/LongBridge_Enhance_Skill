@@ -33,13 +33,27 @@ from common import (  # noqa: E402
     get_option_chain,
     get_underlying_price,
     get_underlying_price_info,
-    price_source_note,
     is_empty,
+    option_volume_weights,
+    price_source_note,
     print_display_table,
     print_error,
     print_json,
     to_float,
 )
+
+
+def _leg_gamma(price, strike, tenor, rate, side, contract, quote):
+    """只从同侧合约或链上取 IV。原生 gamma 可用于当前值，不能外推剖面。"""
+    for source, data in (('bs_contract_iv', contract), ('bs_chain_iv', quote)):
+        iv = to_float(data.get(f'{side}_iv'))
+        if iv and iv > 0:
+            gamma = bs_greeks(price, strike, tenor, rate, iv, side[0].upper())['gamma']
+            return gamma, iv, source
+    native = to_float(contract.get(f'{side}_gamma'))
+    if native is not None and native >= 0:
+        return native, None, 'native'
+    return None, None, 'none'
 
 
 def calc_gex(
@@ -64,92 +78,52 @@ def calc_gex(
     oi_data = get_chain_oi(symbol, date)
     mode = "oi" if oi_data.get("oi_mode") else "volume"
 
+    strikes = oi_data.get('strikes') or {}
+    quotes = {to_float(r.get('strike')): r for r in chain if r.get('standard') is not False}
+    weights = ([(s, v['call_oi'], v['put_oi']) for s, v in strikes.items()]
+               if mode == 'oi' else option_volume_weights(chain))
     rows = []
-    total_gex = 0.0
-    gamma_sources = {"bs_contract_iv": 0, "bs_chain_iv": 0, "native": 0, "none": 0}
-    if mode == "oi":
-        for strike_s, v in sorted(oi_data["strikes"].items()):
-            call_oi, put_oi = float(v["call_oi"]), float(v["put_oi"])
-            if call_oi == 0 and put_oi == 0:
+    profile = {}
+    gamma_sources = {'bs_contract_iv': 0, 'bs_chain_iv': 0, 'native': 0, 'none': 0}
+    missing = []
+    total = 0.0
+    for strike, calls, puts in sorted(weights):
+        if not calls and not puts:
+            continue
+        row: dict = {'strike': strike}
+        profile[strike] = {'call_oi': calls, 'put_oi': puts}
+        net = 0.0
+        complete = True
+        for side, weight, sign in (('call', calls, 1), ('put', puts, -1)):
+            gamma, iv, source = _leg_gamma(price, strike, T, rate, side,
+                                           strikes.get(strike, {}), quotes.get(strike, {}))
+            gamma_sources[source] += 1
+            profile[strike][f'{side}_iv'] = iv
+            row[f'{side}_gamma'] = round(gamma, 6) if gamma is not None else None
+            row[f'{side}_oi'] = weight if mode == 'oi' else None
+            if mode == 'volume':
+                row[f'{side}_vol'] = weight
+            if weight and gamma is None:
+                missing.append({'strike': strike, 'side': side})
+                row[f'{side}_gex'] = None
+                complete = False
                 continue
-            chain_row = next((r for r in chain
-                              if abs((to_float(r.get("strike")) or 0) - strike_s) < 0.001), {})
-            def _gamma(native, iv, cp):
-                iv_contract = to_float(iv)
-                if iv_contract and iv_contract > 0:
-                    return bs_greeks(price, strike_s, T, rate, iv_contract, cp)["gamma"], "bs_contract_iv"
-                # IV 回退按方向取同侧 chain IV(偏斜下 call_iv ≠ put_iv,
-                # put 侧回退用 call_iv 会失真)
-                iv_chain = to_float(chain_row.get("call_iv" if cp == "C" else "put_iv"))
-                if iv_chain and iv_chain > 0:
-                    return bs_greeks(price, strike_s, T, rate, iv_chain, cp)["gamma"], "bs_chain_iv"
-                if native is not None:
-                    return native, "native"
-                return 0.0, "none"
-            call_gamma, src1 = _gamma(v["call_gamma"], v["call_iv"], "C")
-            put_gamma, src2 = _gamma(v["put_gamma"], v["put_iv"], "P")
-            gamma_sources[src1] += 1
-            gamma_sources[src2] += 1
+            # 每张 100 股，按标的变化 1% 的口径计算。
+            contribution = sign * gamma * weight * price ** 2 if gamma is not None else 0.0
+            row[f'{side}_gex'] = round(contribution, 0)
+            net += contribution
+        row['net_gex'] = round(net, 0) if complete else None
+        rows.append(row)
+        total += net
+    total_gex = None if missing else round(total, 0)
+    label = '缺少有效 Gamma，暂停汇总' if missing else _gex_label(total)
+    zero_gamma = _find_flip_profile(profile, price, T, rate) if mode == 'oi' else None
 
-            call_gex = call_gamma * call_oi * 100 * price * price * 0.01
-            put_gex = -put_gamma * put_oi * 100 * price * price * 0.01
-            net = call_gex + put_gex
-            total_gex += net
-            rows.append({
-                "strike": strike_s, "call_gamma": round(call_gamma, 6),
-                "put_gamma": round(put_gamma, 6),
-                "call_oi": int(call_oi), "put_oi": int(put_oi),
-                "call_gex": round(call_gex, 0), "put_gex": round(put_gex, 0),
-                "net_gex": round(net, 0),
-            })
-    else:
-        for r in chain:
-            if r.get("standard") is False:
-                continue
-            strike = to_float(r.get("strike"))
-            if strike is None or strike <= 0:
-                continue
-            call_iv = to_float(r.get("call_iv"))
-            put_iv = to_float(r.get("put_iv"))
-            call_vol = to_float(r.get("call_vol"), 0) or 0
-            put_vol = to_float(r.get("put_vol"), 0) or 0
-            if call_vol == 0 and put_vol == 0:
-                continue
-            call_gamma = bs_greeks(price, strike, T, rate, call_iv, "C")["gamma"] if call_iv and call_iv > 0 else 0
-            put_gamma = bs_greeks(price, strike, T, rate, put_iv, "P")["gamma"] if put_iv and put_iv > 0 else 0
-            call_gex = call_gamma * call_vol * 100 * price * price * 0.01
-            put_gex = -put_gamma * put_vol * 100 * price * price * 0.01
-            net = call_gex + put_gex
-            total_gex += net
-            rows.append({
-                "strike": strike, "call_gamma": round(call_gamma, 6),
-                "put_gamma": round(put_gamma, 6),
-                "call_oi": int(call_vol), "put_oi": int(put_vol),  # 代理口径下放成交量
-                "call_gex": round(call_gex, 0), "put_gex": round(put_gex, 0),
-                "net_gex": round(net, 0),
-            })
-
-    # 只有 OI 剖面提供过零点。成交量模式保留每档贡献最小值的独立字段。
-    rows.sort(key=lambda x: x["strike"])
-    if mode == "oi":
-        zero_gamma = _find_flip_profile(oi_data["strikes"], price, T, rate)
-    else:
-        zero_gamma = None
-
-    weight_note = ("✅ 真实 OI 加权(calc-index)" if mode == "oi"
-                   else "⚠️ 成交量加权(近似,Longbridge chain 无按行权价 OI)")
-    if mode == "oi" and rows:
-        _src_labels = [
-            ("bs_contract_iv", "BS gamma(合约IV)"),
-            ("bs_chain_iv", "chain IV"),
-            ("native", "服务端 gamma(仅3位小数,仅作兜底)"),
-            ("none", "无IV"),
-        ]
-        gamma_note = " / ".join(
-            f"{label} {gamma_sources[k]} 条" for k, label in _src_labels if gamma_sources[k] > 0
-        )
-    else:
-        gamma_note = "BS 计算 gamma"
+    weight_note = ('✅ 真实 OI 加权(calc-index)' if mode == 'oi'
+                   else '⚠️ OI 不完整或无持仓，使用当日成交量代理')
+    labels = {'bs_contract_iv': 'BS gamma(合约IV)', 'bs_chain_iv': 'chain IV',
+              'native': '服务端 gamma(仅3位小数,仅作兜底)', 'none': '缺少 Gamma'}
+    gamma_note = ' / '.join(f'{labels[k]} {count} 条' for k, count in gamma_sources.items() if count)
 
     result = {
         "symbol": symbol,
@@ -159,11 +133,14 @@ def calc_gex(
         "rate": rate,
         "T_years": round(T, 4),
         "weight_mode": mode,
-        "gamma_sources": gamma_sources if mode == "oi" else {"bs_chain_iv": len(rows) * 2},
-        "total_gex": round(total_gex, 0),
-        "total_gex_label": _gex_label(total_gex),
+        "oi_coverage_pct": oi_data.get('oi_coverage_pct'),
+        "oi_contracts_missing": oi_data.get('oi_contracts_missing'),
+        "gamma_sources": gamma_sources,
+        "missing_gamma_legs": missing,
+        "total_gex": total_gex,
+        "total_gex_label": label,
         "zero_gamma_level": zero_gamma,
-        "volume_min_abs_contribution_strike": _find_zero_gamma(rows, price) if mode == "volume" else None,
+        "volume_min_abs_contribution_strike": _find_zero_gamma(rows, price) if mode == 'volume' and not missing else None,
         "strikes_analyzed": len(rows),
         "per_strike": rows,
         "note": f"{weight_note};{gamma_note}。按 Call 正 / Put 负假设计算。OI 和成交量均不提供做市商净仓位。",
@@ -177,15 +154,16 @@ def calc_gex(
     print(f"  权重口径: {weight_note}")
     print(f"  gamma 来源: {gamma_note}")
     print(f"  剩余时间: {T*365:.0f} 天")
-    print(f"  总 GEX: {total_gex:,.0f}  → {_gex_label(total_gex)}")
-    print(f"  Gamma 翻转点: {zero_gamma if zero_gamma else '未检测到明确翻转'}")
+    total_text = f'{total_gex:,.0f}' if total_gex is not None else 'N/A'
+    print(f"  总 GEX: {total_text}  → {label}")
+    print(f"  Gamma 翻转点: {zero_gamma if zero_gamma else '数据不足或未检测到明确翻转'}")
     print()
-    top = sorted(rows, key=lambda x: abs(x["net_gex"]), reverse=True)[:8]
+    top = sorted((r for r in rows if r['net_gex'] is not None), key=lambda x: abs(x['net_gex']), reverse=True)[:8]
     top.sort(key=lambda x: x["strike"])
     print("Gamma 贡献最大的行权价(top 8 by |net_gex|):")
     print_display_table(
         [{"行权价": r["strike"], "call_γ": r["call_gamma"], "put_γ": r["put_gamma"],
-          "call_w": r["call_oi"], "put_w": r["put_oi"],
+          "call_w": r.get('call_vol', r['call_oi']), "put_w": r.get('put_vol', r['put_oi']),
           "net_GEX": f"{r['net_gex']:,.0f}"} for r in top],
         columns=["行权价", "call_γ", "put_γ", "call_w", "put_w", "net_GEX"])
     return result
@@ -219,7 +197,10 @@ def _nearest_sign_crossing(xs, ys, spot):
     crossings = []
     previous = None
     first_zero = last_zero = None
-    for x, y in zip(xs, ys):
+    if len(xs) != len(ys):
+        raise ValueError('GEX 采样价与计算值数量不一致')
+    for index, x in enumerate(xs):
+        y = ys[index]
         if y == 0:
             if first_zero is None:
                 first_zero = x
@@ -228,7 +209,7 @@ def _nearest_sign_crossing(xs, ys, spot):
         if previous is not None:
             x0, y0 = previous
             if (y0 < 0 < y) or (y0 > 0 > y):
-                if first_zero is None:
+                if first_zero is None or last_zero is None:
                     crossings.append(x0 - y0 * (x - x0) / (y - y0))
                 else:
                     crossings.append(min(last_zero, max(first_zero, spot)))
@@ -247,10 +228,13 @@ def _find_flip_profile(oi_strikes: dict, price: float, T: float,
     """
     legs = []
     for s, v in oi_strikes.items():
-        if v["call_oi"] and v["call_iv"]:
-            legs.append((s, v["call_iv"], float(v["call_oi"]), "C"))
-        if v["put_oi"] and v["put_iv"]:
-            legs.append((s, v["put_iv"], float(v["put_oi"]), "P"))
+        for side in ('call', 'put'):
+            oi = v[f'{side}_oi']
+            if oi:
+                iv = to_float(v[f'{side}_iv'])
+                if not iv or iv <= 0:
+                    return None
+                legs.append((s, iv, float(oi), side[0].upper()))
     if not legs:
         return None
     # 翻转点可能远离现价(深度价内持仓重的标的可达 -20% 以上),自动扩域重试

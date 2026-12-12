@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from statistics import median
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 
@@ -53,6 +54,19 @@ def _percentile_of(series: list[float], current: float) -> float:
     return below / len(series) * 100
 
 
+def _current_multiple(overview: dict, history: dict) -> tuple[float | None, str]:
+    # overview.circle 是股价。旧版响应把当前倍数放在 history.circle。
+    raw = overview.get("metric")
+    if raw is not None:
+        text = str(raw).strip()
+        if text.endswith(("x", "X", "倍", "×")):
+            text = text[:-1].strip()
+        value = to_float(text)
+        return value, "overview.metric" if value is not None else "unavailable"
+    value = to_float(history.get("circle"))
+    return value, "history.circle" if value is not None else "unavailable"
+
+
 def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict:
     data = get_valuation(symbol)
     if not data:
@@ -61,39 +75,42 @@ def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict
     # 1. 历史:各 metric 的当前值/分位/区间
     metrics_out = []
     hist = ((data.get("history") or {}).get("metrics")) or {}
-    overview_metrics = ((data.get("overview") or {}).get("metrics")) or {}
+    overview = data.get("overview") or {}
+    overview_metrics = overview.get("metrics") or {}
     for name, m in hist.items():
         series = [to_float(p.get("value")) for p in (m.get("list") or [])]
         series = [v for v in series if v and v > 0]
-        current = to_float(m.get("circle"))
-        if current is None and series:
-            current = series[-1]
-        if not series or current is None:
+        if not series:
             continue
-        pctl = _percentile_of(series, current)
+        current, source = _current_multiple(overview_metrics.get(name) or {}, m)
+        pctl = _percentile_of(series, current) if current is not None and current > 0 else None
+        label = (_pctl_label(pctl) if pctl is not None else
+                 "当前倍数不可用，暂停估值评分" if current is None else "当前倍数非正，暂停估值评分")
         metrics_out.append({
             "metric": name.upper(),
             "current": current,
+            "current_source": source,
+            "as_of": overview.get("date") if source == "overview.metric" else None,
             "hist_high": max(series),
-            "hist_median": to_float(m.get("median")) or sorted(series)[len(series) // 2],
+            "hist_median": median(series),
             "hist_low": min(series),
             "history_points": len(series),
-            "percentile": round(pctl, 1),
-            "label": _pctl_label(pctl),
+            "percentile": round(pctl, 1) if pctl is not None else None,
+            "label": label,
         })
 
     if not metrics_out:
         raise ValueError(f"{symbol} 无可用估值历史序列(valuation.history.metrics 为空)")
 
     # 2. 同行预览(valuation.peers 仅少量样例) + 完整行业排名(industry-valuation dist)
-    main = metrics_out[0]
+    main = next((m for m in metrics_out if m['metric'] == 'PE'), metrics_out[0])
     peers = (data.get("peers") or {}).get(main["metric"].lower()) or {}
     target_ticker, _ = parse_underlying(symbol)
     peer_rows = []
     for p in (peers.get("list") or []):
         cid = str(p.get("counter_id", ""))
-        peer_sym = counter_id_to_symbol(cid) or cid
-        peer_ticker = parse_underlying(peer_sym)[0] if "." in peer_sym else cid.upper().split("/")[-1]
+        peer_sym = str(p.get("symbol") or counter_id_to_symbol(cid) or cid)
+        peer_ticker = parse_underlying(peer_sym)[0] if "." in peer_sym else peer_sym.upper().split("/")[-1]
         peer_rows.append({
             "symbol": peer_sym,
             "name": p.get("name", ""),
@@ -146,8 +163,9 @@ def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict
             "list": peer_rows,
         },
         "main": {"metric": main["metric"], "current": main["current"],
+                 "current_source": main["current_source"], "as_of": main["as_of"],
                  "percentile": main["percentile"], "verdict": main["label"]},
-        "note": ("分位基于 valuation 历史(约5年)序列;越低越便宜。"
+        "note": ("分位按正数历史样本中低于当前倍数的比例计算。缺失或非正的倍数不评分。"
                  "同行对比 list 仅服务端返回的预览样本;完整行业排名与中位数取自 industry-valuation dist"
                  "(preview_industry_median_raw 与 dist 不一致时不采用)。"),
     }
@@ -160,9 +178,11 @@ def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict
 
     print(f"{symbol} 估值分位")
     for m in metrics_out:
-        print(f"  {m['metric']}: 当前 {m['current']:.2f} | 历史低 {m['hist_low']:.2f} / "
+        current_text = f"{m['current']:.2f}" if m['current'] is not None else "N/A"
+        print(f"  {m['metric']}: 当前 {current_text} ({m['as_of'] or m['current_source']}) | 历史低 {m['hist_low']:.2f} / "
               f"中位 {m['hist_median']:.2f} / 高 {m['hist_high']:.2f}({m['history_points']} 点)")
-        print(f"    → 当前处于历史 {m['percentile']}% 分位  {m['label']}")
+        rank = f"历史 {m['percentile']}% 分位  " if m['percentile'] is not None else ""
+        print(f"    → {rank}{m['label']}")
     if peer_rows:
         print()
         print(f"同行预览(服务端仅返回 {len(peer_rows)} 家,非完整行业,{main['metric']}):")

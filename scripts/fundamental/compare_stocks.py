@@ -20,8 +20,8 @@ import sys
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 
+from common import compare_stocks as compare_stocks_cli  # noqa: E402
 from common import (  # noqa: E402
-    compare_stocks as compare_stocks_cli,
     counter_id_to_symbol,
     is_empty,
     print_display_table,
@@ -56,6 +56,11 @@ def _fmt_cap(v) -> str:
     return f"{f:.0f}"
 
 
+def _rounded(value, digits: int) -> float | str:
+    number = to_float(value)
+    return round(number, digits) if number is not None else ""
+
+
 def fetch_compare(symbols: list[str], currency: str = "USD",
                   output_json: bool = False) -> dict:
     if len(symbols) > 5:
@@ -65,33 +70,27 @@ def fetch_compare(symbols: list[str], currency: str = "USD",
         raise ValueError(f"无对比数据: {', '.join(symbols)}。")
 
     for r in rows:
-        r["symbol"] = counter_id_to_symbol(r.get("counter_id", "")) or r.get("counter_id", "")
+        cid = str(r.get('counter_id') or '')
+        r['symbol'] = str(r.get('symbol') or counter_id_to_symbol(cid) or cid).strip()
 
     # 同组内排名:第 1 名 = 该维度最优(估值类越低越好,质量类越高越好;
     # 估值倍数为负不参与——负 PE 不是"更便宜"而是亏损)
     ranks: dict[str, dict[str, int]] = {}
+    best: dict[str, str | None] = {}
     for key, label, lower_better in _METRICS:
-        vals = [(r.get("symbol"), to_float(r.get(key))) for r in rows]
-        vals = [(s, v) for s, v in vals
-                if v is not None and (v > 0 if key in _VALUATION_KEYS else True)]
-        for i, (s, _) in enumerate(sorted(vals, key=lambda x: x[1],
-                                          reverse=not lower_better)):
-            ranks.setdefault(s, {})[key] = i + 1
-
-    def _best(key: str, lower_better: bool) -> str | None:
-        pairs = [(r.get("symbol"), to_float(r.get(key))) for r in rows]
-        pairs = [(s, v) for s, v in pairs
-                 if v is not None and (v > 0 if key in _VALUATION_KEYS else True)]
-        if not pairs:
-            return None
-        return (min if lower_better else max)(pairs, key=lambda x: x[1])[0]
+        vals = [(r['symbol'], value) for r in rows if r['symbol']
+                and (value := to_float(r.get(key))) is not None
+                and (key not in _VALUATION_KEYS or value > 0)]
+        vals.sort(key=lambda pair: pair[1], reverse=not lower_better)
+        best[label] = vals[0][0] if vals else None
+        for i, (symbol, _) in enumerate(vals, start=1):
+            ranks.setdefault(symbol, {})[key] = i
 
     result = {
         "symbols": symbols,
         "currency": currency,
         "count": len(rows),
-        "best_per_metric": {label: _best(key, lb)
-                            for key, label, lb in _METRICS},
+        "best_per_metric": best,
         "ranks": ranks,
         "rows": rows,
     }
@@ -108,19 +107,18 @@ def fetch_compare(symbols: list[str], currency: str = "USD",
         "名称": str(r.get("name", ""))[:10],
         "现价": r.get("price_close", ""),
         "市值": _fmt_cap(r.get("market_value")),
-        "PE": round(to_float(r.get("pe")), 1) if to_float(r.get("pe")) is not None else "",
+        "PE": _rounded(r.get('pe'), 1),
         "PE名次": ranks.get(r["symbol"], {}).get("pe", ""),
-        "PB": round(to_float(r.get("pb")), 2) if to_float(r.get("pb")) is not None else "",
-        "PS": round(to_float(r.get("ps")), 2) if to_float(r.get("ps")) is not None else "",
-        "ROE%": round(to_float(r.get("roe")), 1) if to_float(r.get("roe")) is not None else "",
-        "净利率%": round(to_float(r.get("net_margin")), 1) if to_float(r.get("net_margin")) is not None else "",
-        "股息率%": round(to_float(r.get("div_yld")), 2) if to_float(r.get("div_yld")) is not None else "",
+        "PB": _rounded(r.get('pb'), 2),
+        "PS": _rounded(r.get('ps'), 2),
+        "ROE%": _rounded(r.get('roe'), 1),
+        "净利率%": _rounded(r.get('net_margin'), 1),
+        "股息率%": _rounded(r.get('div_yld'), 2),
     } for r in rows]
     print_display_table(table, columns=["symbol", "名称", "现价", "市值", "PE", "PE名次", "PB", "PS",
                                         "ROE%", "净利率%", "股息率%"])
     print("\n★ 各维度最优: " + " / ".join(
-        f"{label}={sym or '无数据'}" for (key, label, _), sym in
-        zip(_METRICS, result["best_per_metric"].values())))
+        f"{label}={sym or '无数据'}" for label, sym in best.items()))
     return result
 
 

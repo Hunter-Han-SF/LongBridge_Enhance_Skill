@@ -1,4 +1,4 @@
-# LongBridge Enhance Skill (longbridge-pro) · 0.7.0
+# LongBridge Enhance Skill (longbridge-pro) · 0.7.1
 
 **[English](README.md)** | [中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@
 > ⑥ Technicals (MA/MACD/RSI/KDJ/BOLL/ATR/OBV + composite score + relative strength/Beta + server-side quant)
 > ⑦ Fundamentals (valuation percentile / analyst consensus / financial health / dividend quality / multi-stock compare /
 > business segments / industry rank / consensus detail / corp actions / operating reviews / company profiles
-> + insider trades / 13F institutional holdings / fund holders / shareholders)
+> and insider trades / 13F institutional holdings / fund holders / shareholders)
 > ⑧ Intraday microstructure (VWAP / order-book imbalance / tick order flow / volume profile)
 > ⑨ Buy/sell decisions (dashboard + 28-rule entry checker + watchlist/position scanner + risk position sizing) ⑩ Stock screener (preset strategies / custom filters)
 > — all computed locally from Longbridge CLI data, with an offline regression suite.
@@ -21,15 +21,22 @@
 
 The official `longbridge` skill series gives you **raw data** (option chains, quotes, fundamentals) via the Longbridge CLI. This enhancement skill adds the **compute and fusion layer on top** — Black-Scholes pricing, Greeks, volatility analysis, strategy P&L, anomaly scoring, capital-flow analytics, a full technical-indicator suite, valuation percentiles, analyst consensus, intraday VWAP/order-book/tick analytics, and a five-directional-input dashboard with separate event risk — none of which the raw CLI provides.
 
+## Changes in 0.7.1
+
+Position sizing rejects zero risk limits and rounds shares down to the trading lot. For a mixed-currency scan, run `--capital` separately for each currency. `--use-account` requests net assets in each currency. A missing balance or unverified lot size suspends sizing for the affected symbol. Parallel `--full --json` scans produce a single JSON document.
+
+Valuation percentiles use the current multiple. Missing and nonpositive values receive no score. Max Pain and OI distribution use the full standard chain by default. A missing Greek stays unavailable in the portfolio unless it can be calculated. Explicit leg prices take priority, including the stock cost basis. See the [0.7.1 validation record](docs/fixes-2026-12-12-v071.md).
+
 ## Features
 
 ### 🟢 Module ①: Options analytics (US OPRA)
+
 - **Option chain / expirations / P-C ratio / OCC resolver** — native data wrapped
 - **Single-contract quote** — native server Greeks first (calc-index, incl. OI), Black-Scholes fallback
 - **IV vs HV** — implied vol (from chain) vs historical vol (from K-line)
 - **Volatility smile & skew** — per-strike IV curve + put skew
 - **IV Rank & IV Percentile** — from locally collected constant 30-day ATM IV (`get_iv_history.py`, with `--watchlist`/`--positions` batch capture, `LBR_IV_HISTORY_DIR`, and silent daily capture inside option/dashboard queries). When fewer than 20 comparable observations exist, a 1-year rolling `HV30` cold-start proxy (`hv_52w_proxy`, disabled by `--strict`) is provided alongside `VRP`; legacy records are retained and excluded
-- **Exercise probability / Portfolio Greeks / Expiration P&L / 11 strategy legs** — includes `BULL_PUT_SPREAD`, `BEAR_CALL_SPREAD`, `IRON_CONDOR` seller strategies, `--delta` / `--width` selection, `--check-liquidity` OI check, and inline `--with-pnl` (credit, ROR, BS POP)
+- **Exercise probability / Portfolio Greeks / Expiration P&L / 11 strategies** — `--delta` selects core legs and an explicit `--width` requires an exact match. `--check-liquidity` requires OI of at least 100 and positive volume for each option leg. `--with-pnl` includes credit, ROR and BS POP.
 - **Put/Call Wall** — real-OI walls (calc-index, volume fallback) as support/resistance
 - **Gamma Exposure (GEX)** — OI-weighted gamma and interpolated zero crossings under a Call-positive, Put-negative positioning assumption. OI provides no observed dealer net position
 - **Gamma Profile (flagship)** — multi-expiry (60-day) aggregate GEX surface + interpolated gamma flip + OI-kernel-density fine-grained S/R
@@ -42,6 +49,7 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 - **HK warrants** (HK only) — underlying's full warrant list (leverage/expiry stats) + contract quotes + issuers; direction taken from quote (list `type` unreliable)
 
 ### 🔵 Module ②: Anomaly tracking
+
 - **Anomaly signals** — block trades, limit-up/down, with bull/bear emotion tags
 - **Top movers** — stocks beating 20-day volatility bands, with correlated news
 - **Anomaly composite score** — single-symbol 0-100 score fusing signals + capital flow + change + movers
@@ -49,12 +57,14 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 - **A/H premium** — dual-listed premium K-line/intraday + z-score + convergence trend
 
 ### 💰 Module ③: Capital flow / main force
+
 - **Capital distribution** — large/medium/small order inflow/outflow, net and minute observations. Values retain source units by default. Once the feed convention is verified, set `LBR_CAPITAL_SCALE` to a positive multiplier and `LBR_CAPITAL_FLOW_MODE` to `cumulative` or `incremental` (default `unknown`)
 - **HK broker holdings** — top-10 buy/sell brokers, full detail, single-broker history (HK only)
 - **HK broker queue** — which institution is queuing at each price level (names resolved; support/pressure detection)
 - **Short selling** — daily short-volume ratio + open interest (US days-to-cover / HK cost)
 
 ### 📅 Module ④: Event calendar
+
 - **Earnings calendar** — estimated/actual EPS, published vs TBD
 - **Dividend calendar** — amount, type (regular/special), payment date
 - **Split calendar** — ratio auto-parsed ("5 shares merged into 1" → 5→1 reverse split)
@@ -62,12 +72,14 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 - **Macro release calendar + market-holiday calendar**
 
 ### 🌡️ Module ⑤: Market sentiment
+
 - **Market temperature** — 0-100 index + valuation/sentiment sub-scores + history
 - **Heat rankings** — total heat / rising / trading / discussion / watchlist across markets
 - **Daily briefing** — one-click aggregate (temp + heat top5 + movers top5 + anomaly stats + SPY P/C)
 - **Macro indicators** — CPI/PMI/rates history + beat/miss statistics
 
 ### 📈 Module ⑥: Technicals
+
 - **Full indicator suite** — MA/EMA/MACD/RSI(Wilder)/KDJ/BOLL/ATR/OBV/MFI/volume ratio/ROC/Williams %R/CCI/52-week position/max drawdown, on forward-adjusted K-lines
 - **Signal detection** — MA alignment, MA/MACD/KDJ golden & death crosses, overbought/oversold, 20-day breakouts, 250-day line
 - **Composite score** — 0-100 across trend/momentum/volume/position dimensions
@@ -76,6 +88,7 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 - **Server-side quant indicators & backtest** — pine presets (EMA/RSI/MACD + EMA-cross backtest). `--cross-check` explicitly skips comparison in text and JSON because the server summary lacks verifiable bar times, adjustment and warm-up inputs
 
 ### 🏦 Module ⑦: Fundamentals
+
 - **Valuation percentile** — current PE/PB vs 5-year history percentile + industry peer comparison
 - **Analyst consensus** — rating distribution, target-price range vs spot, EPS forecast dispersion
 - **Financial health** — key line items from all three statements with traffic-light ratings (growth/profitability/leverage/cash flow). Cross-statement ratios require compatible reporting periods, and the verdict stays unassessed when key metrics are unavailable
@@ -87,17 +100,20 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 - **Corporate actions / HK operating reviews / company profiles + executives**
 
 ### 🧠 Module ⑦ signal sources (institutions & insiders)
+
 - **Insider trades** (SEC Form 4, US only) — P/S purchase/sale totals, with grants, exercises and issuer dispositions listed separately. Net value describes transactions without inferring intent
 - **13F institutional holdings** — AUM rankings / per-firm holdings / quarter-over-quarter changes (new/added/reduced/exited)
 - **Fund holders / shareholders** — who is overweight, increase/decrease direction
 
 ### ⚡ Module ⑧: Intraday microstructure
+
 - **VWAP analysis** — price vs session VWAP deviation, the share of valid observations above VWAP, and input coverage. Thirty-minute trends require the matching timestamp
 - **Order-book pressure** — L2 depth imbalance, bid/ask volume ratio, largest walls
 - **Tick order flow** — uptick/downtick estimates for volume and notional, with unclassified trades shown separately. Price direction does not identify the trade aggressor
 - **Volume Profile** (5-day) — point of control (highest-volume price level) + 70% Value Area (VAH/VAL) + position judgment
 
 ### 🎯 Module ⑨: Buy/sell decision dashboard + entry discipline checker
+
 - **Directional score** — technical 30, valuation 15, capital flow 20, US options 10, analysts 15. A signal requires technicals and at least 60 points of observed weight.
 - **Event risk** — earnings within seven days can reduce a bullish score by up to seven points, stopping at neutral. Event risk is separate from directional coverage.
 - Insider/13F/fund-holder signals available as additional independent context
@@ -111,6 +127,7 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
   (recent stop-out, familiarity, sector ranking …) resolve via CLI flags. A pending required item, unavailable live price or volume, or an unconfirmed B0 gate prevents a pass. Use `--target-price` to supply the B0 target.
 
 ### 🔍 Module ⑩: Stock screener
+
 - **Preset strategies** — 17 official strategies (low valuation / high growth / today's gainers …) run by ID
 - **Custom filters** — `pettm:10:50 roe:5:` style conditions (25+ indicator keys)
 - **Screen → score workflow** — pipe screened names straight into the directional dashboard with separate event risk
@@ -118,7 +135,7 @@ The official `longbridge` skill series gives you **raw data** (option chains, qu
 ## Requirements
 
 - **Longbridge CLI** installed and authenticated (`longbridge auth login`)
-- **Python 3.8+ syntax target** (pure standard library). The 0.6.0 suite was run on Python 3.13.15; a Python 3.8 interpreter was not exercised
+- **Python 3.8+** with the standard library. The 0.7.1 offline test suite passed on Python 3.8.10 and 3.13.15 on Windows.
 - Options module needs **OPRA options market data** permission (all other modules only need stock quotes)
 
 ## Installation
@@ -204,10 +221,10 @@ See [`SKILL.md`](SKILL.md) for the full command reference and [the 0.6.0 audit r
 
 These are recorded interface observations and model limitations. The 0.6.0 audit uses offline fixtures; it does not certify the current server contract.
 
-1. **Single-contract `option quote` returned empty in earlier samples** — current wrappers prefer native Greeks via `calc-index`, then fall back to Black-Scholes using chain IV.
+1. **Single-contract quotes** — `option quote` accepts Longbridge contract symbols such as `NVDA261218C128000.US`. Returned fields can vary by expiry and permission. The script uses `calc-index` for native Greeks and fills missing values individually with Black-Scholes when possible.
 2. **No historical IV** — IV Rank/Percentile use **local accumulation** (`get_iv_history.py` daily).
 3. **US options only (OPRA)** — HK / A-share options return empty (HK derivatives covered via `warrant`).
-4. **Per-strike OI — solved** — `calc-index` provides real OI + native Greeks per contract; Wall/GEX/MaxPain/P-C OI now use real OI (volume only as fallback).
+4. **Per-strike OI** — `calc-index` supplies OI per contract. Wall, GEX and Max Pain can use a labeled volume proxy only if every standard strike has valid volume on both sides and some contracts traded. The OI ratio requires complete OI for the selected strikes and positive Call OI.
 5. **broker-holding / brokers queue are HK-only** — US symbols return empty.
 6. **Short data US/HK fields differ** — auto-detected by field presence.
 7. **Depth/trades are snapshots** — after-hours shows the last snapshot; tick-flow sample size depends on session.
@@ -223,7 +240,8 @@ For the full mapping (Futu↔Longbridge options, plus new modules CLI field map)
 
 ## Verification
 
-Offline regression tests cover selected formula and input edge cases. Directional weights and setup rules are heuristics without out-of-sample return validation.
+Version 0.7.1 passed 492 offline tests on both supported test runtimes, including 29 new regressions. Directional weights and setup rules remain unverified against out-of-sample returns.
+
 - Black-Scholes: tested positive-input cases satisfy put-call parity and finite-difference sensitivities within floating-point tolerances; deterministic limits and undefined payoff kinks have separate regressions
 - Historical Volatility: matches `statistics.stdev` to floating-point precision
 - P&L break-even: piecewise expiry payoff and analytical break-even roots

@@ -29,8 +29,9 @@ from common import (  # noqa: E402
     get_option_chain,
     get_underlying_price,
     get_underlying_price_info,
-    price_source_note,
     is_empty,
+    option_volume_weights,
+    price_source_note,
     print_display_table,
     print_error,
     print_json,
@@ -58,18 +59,14 @@ def find_walls(chain: list[dict], oi_data: dict | None, n: int = 3,
                 put_rows.append({"strike": s, "weight": float(v["put_oi"]), "iv": v["put_iv"]})
             if v["call_oi"] > 0:
                 call_rows.append({"strike": s, "weight": float(v["call_oi"]), "iv": v["call_iv"]})
-    if not put_rows and not call_rows:
-        for r in chain:
-            strike = to_float(r.get("strike"))
-            put_vol = to_float(r.get("put_vol"), 0) or 0
-            call_vol = to_float(r.get("call_vol"), 0) or 0
-            put_iv = to_float(r.get("put_iv"))
-            call_iv = to_float(r.get("call_iv"))
-            if strike is not None:
-                if put_vol > 0:
-                    put_rows.append({"strike": strike, "weight": put_vol, "iv": put_iv})
-                if call_vol > 0:
-                    call_rows.append({"strike": strike, "weight": call_vol, "iv": call_iv})
+    else:
+        quotes = {to_float(r.get('strike')): r for r in chain if r.get('standard') is not False}
+        for strike, calls, puts in option_volume_weights(chain):
+            row = quotes[strike]
+            if puts:
+                put_rows.append({'strike': strike, 'weight': puts, 'iv': to_float(row.get('put_iv'))})
+            if calls:
+                call_rows.append({'strike': strike, 'weight': calls, 'iv': to_float(row.get('call_iv'))})
 
     if price:
         put_otm = [r for r in put_rows if r["strike"] <= price]
@@ -127,11 +124,13 @@ def analyze_walls(
         "underlying_price_source": get_underlying_price_info(symbol),
         "atm_strike": atm,
         "weight_mode": mode,
+        "oi_coverage_pct": oi_data.get('oi_coverage_pct'),
+        "oi_contracts_missing": oi_data.get('oi_contracts_missing'),
         "primary_put_wall": put_wall_top,
         "primary_call_wall": call_wall_top,
         "walls": result_walls,
-        "note": (f"基于真实 OI(存量持仓口径)" if mode == "oi"
-                 else "基于当日成交量(近似,Longbridge chain 无按行权价 OI,已回退)"),
+        "note": ("基于真实 OI(存量持仓口径)" if mode == "oi"
+                 else "OI 不完整或无持仓，使用当日成交量代理"),
     }
 
     if output_json:
@@ -142,7 +141,7 @@ def analyze_walls(
     print(f"  口径: {'✅ 真实 OI' if mode == 'oi' else '⚠️ 成交量近似'}")
     print(f"  ATM 行权价: {atm}")
     print()
-    print(f"🟢 Put Wall(最大持仓 Put,关键支撑):")
+    print(f"🟢 Put Wall（按 {weight_name} 排序）")
     if result_walls["put_walls"]:
         print_display_table(
             [{"行权价": w["strike"], weight_name: f"{w['weight']:,.0f}",
@@ -150,7 +149,7 @@ def analyze_walls(
               "位置": w["position"]} for w in result_walls["put_walls"]],
             columns=["行权价", weight_name, "IV", "位置"])
     print()
-    print(f"🔴 Call Wall(最大持仓 Call,关键阻力):")
+    print(f"🔴 Call Wall（按 {weight_name} 排序）")
     if result_walls["call_walls"]:
         print_display_table(
             [{"行权价": w["strike"], weight_name: f"{w['weight']:,.0f}",
@@ -161,17 +160,11 @@ def analyze_walls(
     if put_wall_top and call_wall_top:
         put_desc = "支撑" if put_wall_top < price else _wall_label(put_wall_top, price)
         call_desc = "阻力" if call_wall_top > price else _wall_label(call_wall_top, price)
-        print(f"预计区间: {put_wall_top}({put_desc}) ~ {call_wall_top}({call_desc})")
+        print(f"集中价位 {put_wall_top}({put_desc}) ~ {call_wall_top}({call_desc})")
         if put_wall_top > price:
-            print(f"  ⚠️ 现价下方无 Put 持仓,Put Wall 已回退到全部行权价({put_wall_top})")
+            print(f"  ⚠️ 现价下方无 Put 持仓或成交量峰值，已回退到全部行权价({put_wall_top})")
         if call_wall_top < price:
-            print(f"  ⚠️ 现价上方无 Call 持仓,Call Wall 已回退到全部行权价({call_wall_top})")
-        if put_wall_top < price < call_wall_top:
-            print(f"  现价 {price} 在区间内,Wall 形成箱体震荡")
-        elif price <= put_wall_top:
-            print(f"  ⚠️ 现价已跌破 Put Wall {put_wall_top},可能向下突破")
-        else:
-            print(f"  ⚠️ 现价已突破 Call Wall {call_wall_top},可能向上突破")
+            print(f"  ⚠️ 现价上方无 Call 持仓或成交量峰值，已回退到全部行权价({call_wall_top})")
     return result
 
 

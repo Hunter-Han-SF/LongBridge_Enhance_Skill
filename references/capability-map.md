@@ -22,7 +22,7 @@
 | `get_option_chain.py` | `option chain <UL> --date` | `get_option_chain` | 某到期日的行权价 + IV + 价格 |
 | `get_option_volume.py` | `option volume` / `volume daily` | `get_option_market_statistic` | 实时/每日 Call-Put 成交量 + **P/C 比率**(原生!) |
 | `resolve_option_code.py` | `build_occ_code` + chain 验证 | `resolve_option_code` | 构造 OCC 代码(Longbridge chain 不返回 symbol) |
-| `get_option_quote.py`(原生部分) | `calc-index <Longbridge合约代码>` | `get_option_quote` | 原生 Greeks/OI 优先，缺失才回退 BS |
+| `get_option_quote.py`(原生部分) | `option quote` 和 `calc-index`，均使用长桥合约代码 | `get_option_quote` | 获取成交价、IV、OI 和原生 Greeks |
 
 ### 🟡 B 档:计算(10 个脚本)
 
@@ -57,13 +57,11 @@
 
 ## 已知限制（历史样本，不代表本次验证当前接口）
 
-### 1. `option quote` 对单合约返回空
-```
-longbridge option quote AAPL260918C00200000 → []
-```
-**现象**:所有美股 OCC 代码查询都返回空数组,但 `option chain --date` 正常返回 IV。
-**原因推测**:CLI 的 `option quote` 可能需要订阅该合约,或 OCC 格式要求不同(token 已确认含 OPRA 权限)。
-**当前路径**:单合约通过 `calc-index` 获取可用原生 Greeks，缺失时才用 BS 公式(chain IV 作输入)回退。两种来源在输出中区分；BS 不含股息或提前行权。
+### 1. 单合约报价的代码格式
+
+早期使用补零的 OCC 代码查询 `option quote` 得到空数组。2026-12-12 使用 CLI 0.31.2 复核时，`longbridge option quote NVDA261218C128000.US` 返回该合约的成交价、IV 和 OI。长桥合约代码使用行权价乘 1000 后的整数和 `.US` 后缀，见 `build_lbr_option_symbol()`。
+
+单合约脚本用 `calc-index` 获取原生 Greeks，逐项用 BS 补算缺值。`backfilled_greeks` 和 `missing_greeks` 分别列出补算项和仍然缺失的项。模型未计股息和提前行权。
 
 ### 2. `option chain` 只返回实时数据,无法查历史
 ```
@@ -103,7 +101,7 @@ chain 同一行权价可能返回多行(零值行或陈旧垃圾行 + 真实行,
 ```
 strike, call_iv, put_iv, call_last, put_last, call_vol, put_vol, standard
 ```
-⚠️ **不返回** OCC 代码(call_symbol/put_symbol),需用 `build_occ_code()` 构造。
+不同到期日的结构可能不同。部分链仅含行权价、长桥合约代码和标准合约标记，调用前应检查每个所需字段。`build_occ_code()` 生成供展示的 OCC 代码。
 ⚠️ **同一行权价可能返回两行**(实测 2026-11-24:TSLA 2026-11-27 有 20 个行权价各两行,一行为全零或陈旧垃圾值,先后顺序每次调用都变),`get_option_chain()` 已统一合并;直接调用 `run_cli("option","chain",...)` 的调用方需自行处理。chain 只有 `last` 没有买卖价,翼部行权价的最新价可能陈旧。
 
 ### `option volume daily` 返回字段(Longbridge)
@@ -115,4 +113,4 @@ put_call_volume_ratio, put_call_open_interest_ratio
 
 ### Futu 对应字段(参考)
 Futu 的 `get_option_quote` 额外返回:delta/gamma/theta/vega/rho/implied_volatility/open_interest/volume。
-Longbridge 的 `option quote` 单合约仍返回空,但 v0.3.2 起可经 **calc-index 按合约获取原生 Greeks + OI**(get_option_quote.py 已接入,BS 回退)。
+长桥可使用合约代码分别查询 `option quote` 和 `calc-index`。权限、到期日及 CLI 版本会影响返回字段。

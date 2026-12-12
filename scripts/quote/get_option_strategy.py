@@ -37,6 +37,7 @@ for _p in (os.path.normpath(os.path.join(_HERE, "..")), _HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from calc_option_pnl import _intrinsic, analyze_pnl  # noqa: E402
 from common import (  # noqa: E402
     bs_greeks,
     build_lbr_option_symbol,
@@ -45,14 +46,13 @@ from common import (  # noqa: E402
     get_option_contract_metrics,
     get_underlying_price,
     get_underlying_price_info,
+    nonnegative_count,
     parse_underlying,
     price_source_note,
     print_error,
     print_json,
     to_float,
-    to_int,
 )
-from calc_option_pnl import _intrinsic, analyze_pnl  # noqa: E402
 from get_iv_history import maybe_record_daily_iv  # noqa: E402
 
 _SUPPORTED_STRATEGIES = (
@@ -101,7 +101,7 @@ def _compute_pop_bs_pct(
     short_ivs: list[float] = []
     all_ivs: list[float] = []
     payoff_legs: list[tuple[float, str, float]] = []
-    for lg, det in zip(legs, details):
+    for lg in legs:
         ot = str(lg.get("type") or "").upper()
         action = str(lg.get("action") or "BUY").upper()
         qty = to_float(lg.get("quantity"), 1.0) or 1.0
@@ -194,12 +194,28 @@ def _compute_bs_portfolio_greeks(
         for k in totals:
             totals[k] += g[k] * sign * qty * 100.0
 
-    if missing and not leg_bs:
+    if missing:
         return None, leg_bs
-    summary = {k: round(v, 4) for k, v in totals.items()}
+    summary: dict = {k: round(v, 4) for k, v in totals.items()}
     summary["basis"] = "BS(chain_iv)"
     summary["complete"] = not missing
     return summary, leg_bs
+
+
+def _actual_widths(legs: list[dict], requested: float | None) -> dict[str, float]:
+    """按同方向的相邻挂牌行权价核对价差和蝶式双翼。"""
+    result = {}
+    for side in ('PUT', 'CALL'):
+        strikes = sorted(leg['strike'] for leg in legs if leg['type'] == side)
+        for index in range(1, len(strikes)):
+            actual = round(strikes[index] - strikes[index - 1], 9)
+            label = side.lower() if len(strikes) == 2 else ('lower' if index == 1 else 'upper')
+            if requested is not None and not math.isclose(actual, requested, abs_tol=1e-9):
+                raise ValueError(f"已选行权价无法满足 width={requested:g}，{label} 实际翼宽 {actual:g}")
+            result[label] = actual
+    if requested is not None and not result:
+        raise ValueError('该策略没有价差翼，不能指定 width')
+    return result
 
 
 def build_strategy(
@@ -226,9 +242,8 @@ def build_strategy(
         raise ValueError("OTM 距离比例必须在 0 与 1 之间")
     if width is not None and (not math.isfinite(width) or width <= 0):
         raise ValueError("价差宽度 width 必须为有限正数")
-    if target_delta is not None:
-        if not math.isfinite(target_delta) or not 0.02 <= target_delta <= 0.49:
-            raise ValueError("目标 Delta(|Δ|) 必须在 0.02 与 0.49 之间")
+    if target_delta is not None and (not math.isfinite(target_delta) or not 0.02 <= target_delta <= 0.49):
+        raise ValueError("目标 Delta(|Δ|) 必须在 0.02 与 0.49 之间")
 
     row_by_strike: dict[float, dict] = {}
     for r in chain:
@@ -279,8 +294,8 @@ def build_strategy(
         if strat in ("STRANGLE", "COLLAR", "CASH_SECURED_PUT", "BEAR_PUT_SPREAD", "BULL_PUT_SPREAD", "IRON_CONDOR") and otm_put is None:
             raise ValueError(f"{expiry} 链上 OTM Put 缺乏有效 IV，无法按目标 Delta {target_delta} 选腿")
     else:
-        call_target = (call_floor + eff_width) if (width is not None and strat == "BULL_CALL_SPREAD") else price * (1 + otm_pct)
-        put_target = (put_ceiling - eff_width) if (width is not None and strat == "BEAR_PUT_SPREAD") else price * (1 - otm_pct)
+        call_target = atm + eff_width if width is not None and strat == 'BULL_CALL_SPREAD' else price * (1 + otm_pct)
+        put_target = atm - eff_width if width is not None and strat == 'BEAR_PUT_SPREAD' else price * (1 - otm_pct)
         otm_call = min(call_cands, key=lambda k: abs(k - call_target), default=None)
         otm_put = min(put_cands, key=lambda k: abs(k - put_target), default=None)
 
@@ -346,6 +361,7 @@ def build_strategy(
             leg(long_call, "CALL", "BUY"),
         ]
 
+    actual_widths = _actual_widths(legs, width)
     bs_portfolio, leg_bs = _compute_bs_portfolio_greeks(legs, price, T, rate, row_by_strike)
 
     contract_metrics: dict[str, dict] = {}
@@ -364,6 +380,7 @@ def build_strategy(
     legs_meta: list[dict] = []
     low_oi_legs: list[str] = []
     zero_vol_legs: list[str] = []
+    missing_vol_legs: list[str] = []
     for lg in legs:
         ot = lg["type"]
         strike = lg["strike"]
@@ -377,7 +394,7 @@ def build_strategy(
         row = row_by_strike.get(strike) or {}
         is_call = ot == "CALL"
         last_px = to_float(row.get("call_last" if is_call else "put_last"))
-        vol = to_int(row.get("call_vol" if is_call else "put_vol"))
+        vol = nonnegative_count(row.get("call_vol" if is_call else "put_vol"))
         bs_entry = leg_bs.get((strike, ot)) or {}
         iv = bs_entry.get("iv") or to_float(row.get("call_iv" if is_call else "put_iv"))
         bs_d = bs_entry.get("delta")
@@ -387,7 +404,7 @@ def build_strategy(
         if check_liquidity:
             csym = build_lbr_option_symbol(ticker, expiry, strike, ot)
             cm = contract_metrics.get(csym) or {}
-            oi = to_int(cm.get("oi"))
+            oi = nonnegative_count(cm.get("oi"))
             label = f"{lg['action']} {strike} {ot}"
             if oi is None:
                 liq_warn = "未获取到OI"
@@ -395,8 +412,10 @@ def build_strategy(
             elif oi < 100:
                 liq_warn = f"OI偏低({oi}<100)"
                 low_oi_legs.append(label)
-            if vol is None or vol == 0:
-                zero_vol_legs.append(label)
+            if not vol:
+                (missing_vol_legs if vol is None else zero_vol_legs).append(label)
+                warning = '成交量未知' if vol is None else '当日零成交'
+                liq_warn = f'{liq_warn}，{warning}' if liq_warn else warning
 
         legs_meta.append({
             "strike": strike,
@@ -420,6 +439,7 @@ def build_strategy(
         "selection_mode": "delta" if target_delta is not None else "otm_pct",
         "target_delta": target_delta,
         "width": width,
+        "actual_widths": actual_widths,
         "atm_strike": atm,
         "otm_call_strike": otm_call,
         "otm_put_strike": otm_put,
@@ -438,7 +458,10 @@ def build_strategy(
             "checked": True,
             "low_oi_legs": low_oi_legs,
             "zero_volume_legs": zero_vol_legs,
-            "passed": len(low_oi_legs) == 0,
+            "missing_volume_legs": missing_vol_legs,
+            "oi_passed": not low_oi_legs,
+            "volume_passed": not (zero_vol_legs or missing_vol_legs),
+            "passed": not (low_oi_legs or zero_vol_legs or missing_vol_legs),
         }
 
     pnl_summary = None
@@ -477,12 +500,12 @@ def build_strategy(
         return result
 
     mode_str = (f"目标|Δ|≈{target_delta}" if target_delta is not None else f"OTM≈{otm_pct*100:.1f}%")
-    if width is not None:
-        mode_str += f", 翼宽={width}"
+    if actual_widths:
+        mode_str += ', 实际翼宽 ' + ', '.join(f'{side}={w:g}' for side, w in actual_widths.items())
     print(f"策略: {strat}  标的 {underlying}(现价 {price}{price_source_note(underlying)})  到期 {expiry}  [{mode_str}]")
     print(f"  ATM={atm}  OTM Call={otm_call}  OTM Put={otm_put}")
     print(f"  {_describe(strat)}")
-    print(f"  组合腿:")
+    print("  组合腿:")
     for lm in legs_meta:
         parts = [f"{lm['action']} {lm['quantity']}× {lm['strike']} {lm['type']}"]
         if lm.get("bs_delta") is not None and lm["type"] != "STOCK":
@@ -502,16 +525,18 @@ def build_strategy(
     if check_liquidity:
         liq = result["liquidity"]
         if liq["passed"]:
-            print("  💧 流动性检查: ✅ 各期权腿 OI ≥ 100")
-        else:
-            print(f"  ⚠️ 流动性预警: {', '.join(liq['low_oi_legs'])}")
+            print("  💧 流动性检查通过，各腿 OI ≥ 100 且有成交")
+        elif liq['low_oi_legs']:
+            print(f"  ⚠️ 持仓量不足或缺失 {', '.join(liq['low_oi_legs'])}")
+        if liq['missing_volume_legs']:
+            print(f"  ⚠️ 成交量未知 {', '.join(liq['missing_volume_legs'])}")
         if liq["zero_volume_legs"]:
             print(f"  ℹ️ 当日零成交腿: {', '.join(liq['zero_volume_legs'])}")
 
     if pnl_summary:
         cf = pnl_summary["net_cashflow"]
         cf_label = f"净收入权利金 +${cf:.2f}" if cf > 0 else f"净支出成本 ${abs(cf):.2f}"
-        print(f"\n  ◆ 内联损益摘要:")
+        print("\n  ◆ 内联损益摘要:")
         print(f"    {cf_label}  |  盈亏平衡: {pnl_summary['break_even_points']}")
         print(f"    最大盈利: {pnl_summary['max_profit']}  |  最大亏损: {pnl_summary['max_loss']}")
         ror_s = f"{pnl_summary['return_on_risk_pct']}%" if pnl_summary["return_on_risk_pct"] is not None else "N/A"
@@ -525,7 +550,7 @@ def build_strategy(
                 f"Θ={bs_portfolio['theta']}/日  Vega={bs_portfolio['vega']}/1%IV"
             )
 
-    print(f"\n  把以下 JSON 传给 calc_option_pnl.py / calc_option_greeks.py:")
+    print("\n  把以下 JSON 传给 calc_option_pnl.py / calc_option_greeks.py:")
     print(json.dumps(legs, ensure_ascii=False))
     return result
 
@@ -555,7 +580,7 @@ if __name__ == "__main__":
     parser.add_argument("--delta", type=float, default=None, dest="target_delta",
                         help="按目标 |Delta| 选腿(如 0.20, 范围 0.02~0.49, 零额外API开销)")
     parser.add_argument("--width", type=float, default=None,
-                        help="保护翼行权价宽度(美元, 如 5; 默认按 otm-pct 推算)")
+                        help="要求实际翼宽精确匹配指定美元金额，省略时按 otm-pct 就近选择")
     parser.add_argument("--rate", type=float, default=0.045, help="无风险利率(默认 0.045)")
     parser.add_argument("--check-liquidity", action="store_true",
                         help="批量校验各期权腿 OI 与当日成交量")

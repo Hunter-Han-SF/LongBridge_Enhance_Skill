@@ -49,15 +49,12 @@ def _rank_mode(market: str, count: int, output_json: bool) -> dict:
             continue
         print(f"{cat.get('name', '')}(共 {len(lists)} 个行业,按涨跌排序)")
         rows = [{
-            "行业": str(l.get("name", ""))[:16],
-            "BK id": l.get("counter_id", ""),
-            # JSON 的 chg 是分数形式(0.1544 = +15.44%,与 CLI pretty 输出对照确认)
-            "涨跌%": round(to_float(l.get("chg")) * 100, 2)
-                if to_float(l.get("chg")) is not None else "",
-            "领涨股": f"{l.get('leading_ticker', '')} {str(l.get('leading_name', ''))[:10]}",
-            "领涨%": round(to_float(l.get("leading_chg")) * 100, 2)
-                if to_float(l.get("leading_chg")) is not None else "",
-        } for l in lists[:count]]
+            "行业": str(item.get("name", ""))[:16],
+            "BK id": item.get("counter_id", ""),
+            "涨跌%": round(chg * 100, 2) if (chg := to_float(item.get('chg'))) is not None else '',
+            "领涨股": f"{item.get('leading_ticker', '')} {str(item.get('leading_name', ''))[:10]}",
+            "领涨%": round(lead * 100, 2) if (lead := to_float(item.get('leading_chg'))) is not None else '',
+        } for item in lists[:count]]
         print_display_table(rows, columns=["行业", "BK id", "涨跌%", "领涨股", "领涨%"])
         print()
     print("提示: 用 --peers <BK id> 查行业层级树")
@@ -103,19 +100,18 @@ def _valuation_mode(symbol: str, output_json: bool) -> dict:
         d = dist.get(metric)
         if not d:
             continue
-        ranking = to_float(d.get("ranking"))
+        value, median = to_float(d.get('value')), to_float(d.get('median'))
+        low, high = to_float(d.get('low')), to_float(d.get('high'))
+        ranking = to_float(d.get('ranking')) if value is not None and value > 0 else None
         verdict = ""
         if ranking is not None:
             verdict = ("行业内偏贵" if ranking > 0.7 else
                        "行业内便宜" if ranking < 0.3 else "行业中位")
         rows.append({
             "指标": metric.upper(),
-            "当前值": round(to_float(d.get("value")), 2)
-                if to_float(d.get("value")) is not None else "",
-            "行业中位": round(to_float(d.get("median")), 2)
-                if to_float(d.get("median")) is not None else "",
-            "行业区间": f"{to_float(d.get('low')):.2f} ~ {to_float(d.get('high')):.2f}"
-                if to_float(d.get("low")) is not None else "",
+            "当前值": round(value, 2) if value is not None else "",
+            "行业中位": round(median, 2) if median is not None else "",
+            "行业区间": f"{low:.2f} ~ {high:.2f}" if low is not None and high is not None else "",
             "排名": f"{d.get('rank_index')}/{d.get('rank_total')}",
             "分位": round(ranking * 100, 1) if ranking is not None else "",
             "判断": verdict,

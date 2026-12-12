@@ -26,12 +26,12 @@ from common import (  # noqa: E402
     get_option_expirations,
     get_underlying_price,
     get_underlying_price_info,
-    price_source_note,
-    regular_session_price,
     is_empty,
+    price_source_note,
     print_display_table,
     print_error,
     print_json,
+    regular_session_price,
     to_float,
 )
 
@@ -42,7 +42,7 @@ def _straddle_cost(chain: list[dict], strike: float) -> float | None:
         if s is not None and abs(s - strike) < 0.001:
             c = to_float(r.get("call_last"))
             p = to_float(r.get("put_last"))
-            if c is not None and p is not None:
+            if c is not None and c > 0 and p is not None and p > 0:
                 return c + p
     return None
 
@@ -63,13 +63,14 @@ def _one_expiry(symbol: str, price: float, expiry: str,
     if T <= 0:
         return None
     iv = get_atm_iv(chain, ref)
-    em_pct = straddle / ref * 100
+    em_pct = straddle / price * 100
     # 理论对照:ATM straddle ≈ 0.8·S·σ·√T(近似),此处直接用 IV×√T
     em_iv_pct = (iv * math.sqrt(T) * 100) if (iv and T > 0) else None
-    lo, hi = price * (1 - em_pct / 100), price * (1 + em_pct / 100)
+    lo, hi = price - straddle, price + straddle
     return {
         "expiry": expiry, "days": round(T * 365), "atm_strike": atm,
         "straddle_cost": round(straddle, 2),
+        "chain_reference_move_pct": round(straddle / ref * 100, 2),
         "expected_move_pct": round(em_pct, 2),
         "range_low": round(lo, 2), "range_high": round(hi, 2),
         "iv_implied_move_pct": round(em_iv_pct, 2) if em_iv_pct else None,

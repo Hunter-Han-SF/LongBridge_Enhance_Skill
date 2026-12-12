@@ -37,19 +37,32 @@ for _p in (os.path.normpath(os.path.join(_HERE, "..")), _HERE,
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import common
+import common  # noqa: E402
+from calc_technical_score import score as tech_score  # noqa: E402
 from common import (  # noqa: E402
-    calc_hv, days_to_years, get_atm_iv, get_capital_flow_snapshot, get_finance_calendar,
-    get_kline_adjusted, get_option_chain, get_option_expirations, get_option_volume_realtime,
-    get_short_trades, get_underlying_price, get_underlying_price_info, nearest_tenor_expiry,
-    price_source_note, print_error, print_json, rank_tenor_expiries, regular_session_price,
+    calc_hv,
+    days_to_years,
+    get_atm_iv,
+    get_capital_flow_snapshot,
+    get_finance_calendar,
+    get_kline_adjusted,
+    get_option_chain,
+    get_option_expirations,
+    get_option_volume_realtime,
+    get_short_trades,
+    get_underlying_price,
+    get_underlying_price_info,
+    price_source_note,
+    print_error,
+    print_json,
+    rank_tenor_expiries,
+    regular_session_price,
     to_float,
 )
-from calc_technical_score import score as tech_score  # noqa: E402
-from get_valuation_percentile import analyze as val_analyze  # noqa: E402
 from get_analyst_consensus import analyze as analyst_analyze  # noqa: E402
-from get_market_regime import assess_market_regime  # noqa: E402
 from get_iv_history import maybe_record_daily_iv  # noqa: E402
+from get_market_regime import assess_market_regime  # noqa: E402
+from get_valuation_percentile import analyze as val_analyze  # noqa: E402
 
 WEIGHTS = {"技术面": 30, "估值面": 15, "资金面": 20, "期权定位": 10, "分析师": 15}
 MIN_COVERAGE_WEIGHT = 60
@@ -76,7 +89,7 @@ def _dim_valuation(symbol: str, bulls: list, bears: list) -> tuple[float | None,
         main = r.get("main") or {}
         p = main.get("percentile")
         if p is None:
-            return None, "无数据"
+            return None, main.get("verdict") or "无数据"
         # 便宜(低分位)= 高分
         score = 100 - p
         if p < 30:
@@ -117,7 +130,7 @@ def _dim_capital(symbol: str, bulls: list, bears: list) -> tuple[float | None, s
             st = get_short_trades(symbol, count=10)
             given = st.get("data") or []
             dated = [r for r in given if to_float(r.get("timestamp"))]
-            rows = sorted(dated, key=lambda r: to_float(r["timestamp"])) if dated else list(given)
+            rows = sorted(dated, key=lambda r: float(r["timestamp"])) if dated else list(given)
             latest = to_float(rows[-1].get("rate")) if rows else None
             if latest is not None and 0 <= latest <= 1:
                 is_us = st.get("market") == "US" or (
@@ -137,7 +150,7 @@ def _dim_capital(symbol: str, bulls: list, bears: list) -> tuple[float | None, s
                     elif latest <= 0.1:
                         s += 5
         except Exception:
-            pass
+            detail.append("沽空数据不可用")
         if s is not None:
             return max(min(s, 100), 0), ", ".join(detail)
         # 没有可计分的资金数据时仍带出已取得的明细(如美股空头成交占比,只展示不计分)
@@ -284,7 +297,7 @@ def _dim_event(
                 bulls.append(f"大盘环境: {label}" + (f"({summary})" if summary else ""))
             reg_note = f"{label}" + (f"({summary})" if summary else "")
     except Exception:
-        pass
+        earn_note += "，大盘数据不可用"
 
     if earn_pen is None and not reg_note:
         return None, earn_note
@@ -293,7 +306,7 @@ def _dim_event(
     return total_pen, note
 
 
-def analyze(symbol: str, output_json: bool = False, include_regime: bool = True) -> dict:
+def analyze(symbol: str, output_json: bool = False, include_regime: bool = True, *, quiet: bool = False) -> dict:
     price = get_underlying_price(symbol)
     bulls: list[str] = []
     bears: list[str] = []
@@ -360,6 +373,8 @@ def analyze(symbol: str, output_json: bool = False, include_regime: bool = True)
         "disclaimer": "数据聚合参考,非投资建议。权重为设计选择,请结合自身判断。",
     }
 
+    if quiet:
+        return result
     if output_json:
         print_json(result)
         return result
