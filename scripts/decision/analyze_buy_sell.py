@@ -40,7 +40,6 @@ for _p in (os.path.normpath(os.path.join(_HERE, "..")), _HERE,
 import common  # noqa: E402
 from calc_technical_score import score as tech_score  # noqa: E402
 from common import (  # noqa: E402
-    calc_hv,
     days_to_years,
     get_atm_iv,
     get_capital_flow_snapshot,
@@ -52,6 +51,7 @@ from common import (  # noqa: E402
     get_short_trades,
     get_underlying_price,
     get_underlying_price_info,
+    hv_window,
     price_source_note,
     print_error,
     print_json,
@@ -192,9 +192,8 @@ def _dim_options(symbol: str, bulls: list, bears: list, price: float | None = No
                     hv_win = max(2, round(days_to_years(chosen_exp) * 252))
                 except ValueError:
                     hv_win = 30
-                klines = get_kline_adjusted(symbol, count=hv_win + 1)
-                closes = [k["close"] for k in klines if k.get("close") is not None]
-                hv = calc_hv(closes)
+                klines = get_kline_adjusted(symbol, count=hv_win + 2)
+                hv = hv_window(klines, symbol, hv_win)['historical_volatility']
                 if hv:
                     parts.append(f"IV/HV {iv/hv:.2f}")
                     if iv / hv > 1.3:

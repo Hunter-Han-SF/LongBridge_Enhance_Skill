@@ -163,9 +163,9 @@ class OptionAuditTests(unittest.TestCase):
 
     def test_rank_and_percentile_ignore_legacy_variable_tenor_history(self):
         snapshot = {"series": [{"date": "2026-10-30", "atm_iv_pct": 80},
-                               {"date": "2026-11-01", "atm_iv_pct": 20, "tenor_days": 30},
+                               {"date": "2026-10-29", "atm_iv_pct": 20, "tenor_days": 30},
                                {"date": "2026-11-02", "atm_iv_pct": 40, "tenor_days": 30}],
-                    "date_range": "2026-10-30 ~ 2026-11-02", "appended_today": True}
+                    "date_range": "2026-10-29 ~ 2026-11-02", "appended_today": True}
         for mod, func, field in [(rank, rank.calc_iv_rank, "iv_rank"),
                                  (percentile, percentile.calc_iv_percentile, "iv_percentile")]:
             with self.subTest(func=func.__name__), patch.object(
@@ -173,7 +173,7 @@ class OptionAuditTests(unittest.TestCase):
                 result = func("X.US", min_points=2)
                 self.assertEqual(result[field], 100)
                 self.assertEqual(result["data_points"], 2)
-                self.assertEqual(result["date_range"], "2026-11-01 ~ 2026-11-02")
+                self.assertEqual(result["date_range"], "2026-10-29 ~ 2026-11-02")
 
     def test_iv_rejects_missing_freshness_and_validates_saved_dates(self):
         snapshot = {"series": [], "date_range": ""}
@@ -186,7 +186,7 @@ class OptionAuditTests(unittest.TestCase):
             {"date": "2026-11-03", "atm_iv_pct": "bad", "tenor_days": 30},
             None,
         ]
-        self.assertEqual([x["atm_iv_pct"] for x in history.comparable_iv_series(records)], [20, 30])
+        self.assertEqual([x["atm_iv_pct"] for x in history.comparable_iv_series(records)], [30])  # 11 月 1 日为周日
 
     def test_portfolio_greeks_rejects_cross_asset_and_invalid_action(self):
         import calc_option_greeks as greeks

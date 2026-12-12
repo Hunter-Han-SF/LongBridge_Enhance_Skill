@@ -4,8 +4,7 @@
 数据源: longbridge option chain <SYMBOL> --date <EXPIRY>
 返回每个行权价的: strike / call_iv / put_iv / call_last / put_last / call_vol / put_vol / standard
 
-注意:Longbridge CLI 的 chain 不返回 OCC 代码(symbol),需用 resolve_option_code.py 构造。
-      chain 已含 IV,无需额外调 option quote。
+缺少报价的合约按链上代码分批补查 option quote，保留原链已有有效值。
 
 用法:
     python get_option_chain.py AAPL.US --date 2026-09-18
@@ -23,6 +22,7 @@ sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath
 from common import (  # noqa: E402
     get_option_chain,
     is_empty,
+    nonnegative_count,
     print_display_table,
     print_error,
     print_json,
@@ -45,15 +45,24 @@ def get_chain(
         hi = near_atm * (1 + atm_range)
         rows = [r for r in rows if lo <= (to_float(r.get("strike")) or 0) <= hi]
 
+    legs = [(row, side) for row in rows for side in ('call', 'put')]
+    coverage = {
+        'contracts': len(legs),
+        'backfilled_contracts': sum(bool(r.get(f'{s}_quote_fields')) for r, s in legs),
+        'missing_iv': sum((to_float(r.get(f'{s}_iv')) or 0) <= 0 for r, s in legs),
+        'missing_last': sum((to_float(r.get(f'{s}_last')) or 0) <= 0 for r, s in legs),
+        'missing_volume': sum(nonnegative_count(r.get(f'{s}_vol')) is None for r, s in legs),
+    }
     if output_json:
-        print_json({"symbol": symbol, "expiry": expiry, "data": rows})
+        print_json({"symbol": symbol, "expiry": expiry, "data": rows, "coverage": coverage})
         return rows
 
     if is_empty(rows):
         print(f"无期权链数据。请确认 {symbol} 在 {expiry} 有挂牌期权。")
         return rows
 
-    print(f"{symbol} 到期日 {expiry} 共 {len(rows)} 个行权价:")
+    print(f"{symbol} 到期日 {expiry} 共 {len(rows)} 个行权价，补查 {coverage['backfilled_contracts']} 份合约，"
+          f"缺 IV {coverage['missing_iv']}，无正成交价 {coverage['missing_last']}，缺成交量 {coverage['missing_volume']}")
     cols = ["strike", "call_last", "call_iv", "call_vol", "put_last", "put_iv", "put_vol", "standard"]
     print_display_table(rows, columns=cols)
     return rows

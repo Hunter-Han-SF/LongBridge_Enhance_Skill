@@ -366,11 +366,11 @@ def build_strategy(
 
     contract_metrics: dict[str, dict] = {}
     ticker, _ = parse_underlying(underlying)
+    def contract_code(strike, side):
+        return build_lbr_option_symbol(ticker, expiry, strike, side, row=row_by_strike.get(strike))
+
     if check_liquidity:
-        option_syms = []
-        for lg in legs:
-            if lg["type"] in ("CALL", "PUT"):
-                option_syms.append(build_lbr_option_symbol(ticker, expiry, lg["strike"], lg["type"]))
+        option_syms = [contract_code(lg['strike'], lg['type']) for lg in legs if lg['type'] in ('CALL', 'PUT')]
         if option_syms:
             try:
                 contract_metrics = get_option_contract_metrics(option_syms, fields="oi,iv,delta,gamma") or {}
@@ -402,7 +402,7 @@ def build_strategy(
         oi = None
         liq_warn = None
         if check_liquidity:
-            csym = build_lbr_option_symbol(ticker, expiry, strike, ot)
+            csym = contract_code(strike, ot)
             cm = contract_metrics.get(csym) or {}
             oi = nonnegative_count(cm.get("oi"))
             label = f"{lg['action']} {strike} {ot}"
@@ -423,6 +423,8 @@ def build_strategy(
             "action": lg["action"],
             "quantity": lg["quantity"],
             "iv_pct": round(iv * 100, 2) if iv else None,
+            'lbr_symbol': contract_code(strike, ot),
+            'quote_fields': row.get(f'{ot.lower()}_quote_fields', []),
             "bs_delta": round(bs_d, 3) if bs_d is not None else None,
             "last": last_px,
             "volume": vol,

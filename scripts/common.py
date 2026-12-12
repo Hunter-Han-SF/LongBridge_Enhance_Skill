@@ -651,7 +651,7 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
     消费方都会随机拿到垃圾值,所以在入口统一合并:
       - call/put 两侧分别选: 只看 IV>0 的候选,取 IV 最贴近邻近行权价的一行
         (并列时优先可用侧更多、Call/Put IV 更一致的一行);
-      - 成交量取各行的最大值(同一合约的重复 feed 不重复计)。
+      - 价格、IV 和合约代码取自同一侧的候选行，成交量仅在同一代码内取最大值。
     没有重复行权价时原样返回,不触碰任何数值。
     """
     groups: dict[float, list[dict]] = {}
@@ -675,10 +675,10 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
         iv = _chain_side(row, side)[1]
         return iv is not None and iv > 0
 
-    def pick(strike: float, side: str) -> tuple[float | None, float] | None:
+    def pick(strike: float, side: str) -> dict | None:
         candidates = []
         for i, row in enumerate(groups[strike]):
-            last, iv, _ = _chain_side(row, side)
+            iv = _chain_side(row, side)[1]
             if iv is None or iv <= 0:
                 continue
             reference = ref[(strike, side)]
@@ -688,9 +688,8 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
             comparable = (call_iv is not None and call_iv > 0 and put_iv is not None and put_iv > 0
                           and abs(call_iv - put_iv) <= 0.05)
             parity = 0 if comparable else 1
-            candidates.append(((drift, -sides, parity, i), last, iv))
-        best = min(candidates) if candidates else None
-        return (best[1], best[2]) if best else None
+            candidates.append((drift, -sides, parity, i))
+        return groups[strike][min(candidates)[-1]] if candidates else None
 
     merged_rows: list[dict] = []
     emitted: set[float] = set()
@@ -706,18 +705,95 @@ def _merge_chain_duplicates(rows: list[dict]) -> list[dict]:
         merged = dict(group[0])
         if len(group) > 1:
             for side in ("call", "put"):
-                chosen = pick(s, side)
-                if chosen is not None:
-                    merged[f"{side}_last"], merged[f"{side}_iv"] = chosen
-                volumes = [v for row in group for v in [_chain_side(row, side)[2]]
-                           if v is not None]
-                if volumes:
-                    merged[f"{side}_vol"] = max(volumes)
+                _merge_chain_leg(merged, group, side, pick(s, side))
         merged_rows.append(merged)
     return merged_rows
 
 
-def get_option_chain(underlying: str, expiry: str) -> list[dict]:
+def _listed_code(row: dict, side: str) -> str | None:
+    code = str(row.get(f'{side}_symbol') or '').strip().upper()
+    return code if re.fullmatch(r'[A-Z0-9][A-Z0-9._-]*', code) else None
+
+
+def _valid_quote_field(row: dict, side: str, field: str) -> bool:
+    value = row.get(f'{side}_{field}')
+    return nonnegative_count(value) is not None if field == 'vol' else (to_float(value) or 0) > 0
+
+
+def _merge_chain_leg(merged: dict, group: list[dict], side: str, chosen: dict | None) -> None:
+    """合并一个方向的行情，避免把不同挂牌代码的报价和成交量拼在一起。"""
+    codes = {code for row in group if (code := _listed_code(row, side))}
+    code = _listed_code(chosen, side) if chosen else None
+    if len(codes) > 1:
+        if not code or any(_listed_code(row, side) != code and _valid_quote_field(row, side, 'iv') for row in group):
+            raise ValueError(f"行权价 {merged['strike']} 的 {side} 合约代码冲突，无法确认报价归属")
+        group = [row for row in group if _listed_code(row, side) == code]
+        merged.pop(f'{side}_vol', None)
+    if codes:
+        merged[f'{side}_symbol'] = code or next(iter(codes))
+    if chosen is not None:
+        merged[f'{side}_last'], merged[f'{side}_iv'], _ = _chain_side(chosen, side)
+        if chosen.get('timestamp') != merged.get('timestamp'):
+            merged[f'{side}_iv_time'] = chosen.get('timestamp')
+    elif codes:
+        lasts = [r.get(f'{side}_last') for r in group if _valid_quote_field(r, side, 'last')]
+        if lasts:
+            merged[f'{side}_last'] = lasts[0]
+    volumes = [v for row in group if (v := nonnegative_count(row.get(f'{side}_vol'))) is not None]
+    if volumes:
+        merged[f'{side}_vol'] = max(volumes)
+
+
+def _merge_chain_quote(row: dict, side: str, quote: dict) -> None:
+    raw_iv = str(quote.get('implied_volatility') or '').strip()
+    iv = to_float(raw_iv[:-1] if raw_iv.endswith('%') else raw_iv)
+    if iv is not None and raw_iv.endswith('%'):
+        iv /= 100
+    filled = []
+    for field, value in [('last', to_float(quote.get('last'))), ('iv', iv),
+                         ('vol', nonnegative_count(quote.get('volume')))]:
+        if value is None or value < 0 or (field == 'iv' and not value):
+            continue
+        if not _valid_quote_field(row, side, field):
+            row[f'{side}_{field}'] = value
+            filled.append(field)
+    if filled:
+        row[f'{side}_quote_fields'] = filled
+        row[f'{side}_quote_time'] = quote.get('timestamp')
+
+
+def _fill_chain_quotes(rows: list[dict], underlying: str, expiry: str) -> None:
+    """只补链上有合约代码的缺项。按代码关联，避免批量返回乱序、缺行导致串腿。"""
+    pending = {}
+    for row in rows:
+        for side in ('call', 'put'):
+            code = _listed_code(row, side)
+            if code and not all(_valid_quote_field(row, side, key) for key in ('last', 'vol', 'iv')):
+                pending[code] = (row, side)
+    codes = list(pending)
+    for start in range(0, len(codes), 50):
+        batch = codes[start:start + 50]
+        try:
+            data = run_cli('option', 'quote', *batch, allow_partial=True)
+        except LongbridgeCliError as exc:
+            if _looks_like_auth_error(str(exc)):
+                raise
+            # 补充请求失败时保留原链，避免继续请求已限频的服务。
+            break
+        for quote in normalize_records(data if isinstance(data, list) else []):
+            code = str(quote.get('symbol') or '').upper()
+            if code not in batch:
+                continue
+            row, side = pending[code]
+            if (str(quote.get('underlying_symbol') or underlying).upper() != underlying.upper()
+                    or (quote.get('expiry_date') or expiry) != expiry
+                    or str(quote.get('direction') or side).lower() not in (side, side[0])
+                    or ('strike_price' in quote and to_float(quote['strike_price']) != to_float(row.get('strike')))):
+                continue
+            _merge_chain_quote(row, side, quote)
+
+
+def get_option_chain_rows(underlying: str, expiry: str) -> list[dict]:
     """返回某到期日的期权链(normalize 后,含 strike/call_iv/put_iv 等)。
 
     注意:不同到期日返回字段可能不同。部分链只提供行权价和合约代码，
@@ -730,7 +806,24 @@ def get_option_chain(underlying: str, expiry: str) -> list[dict]:
     # An adjusted contract needs its own root/deliverable; never synthesize it.
     rows = [r for r in normalize_records(data)
             if str(r.get("standard", True)).strip().lower() not in {"false", "0", "no"}]
-    return _merge_chain_duplicates(rows)
+    rows = _merge_chain_duplicates(rows)
+    seen = set()
+    for row in rows:
+        for side in ('call', 'put'):
+            code = _listed_code(row, side)
+            if code in seen:
+                raise ValueError(f'同一期权代码 {code} 对应多个行权价或方向')
+            if code:
+                seen.add(code)
+    return rows
+
+
+def get_option_chain(underlying: str, expiry: str, *, enrich: bool = True) -> list[dict]:
+    """默认补齐带代码的标准合约。只需要档位和代码时可跳过补价。"""
+    rows = get_option_chain_rows(underlying, expiry)
+    if enrich:
+        _fill_chain_quotes(rows, underlying, expiry)
+    return rows
 
 
 def get_option_volume_daily(underlying: str, count: int = 20) -> list[dict]:
@@ -1334,6 +1427,53 @@ def us_market_holiday(d: date) -> bool:
     return d in holidays
 
 
+def us_trading_day(day: date) -> bool:
+    return day.weekday() < 5 and not us_market_holiday(day)
+
+
+def previous_us_session(day: date) -> date:
+    day -= timedelta(days=1)
+    while not us_trading_day(day):
+        day -= timedelta(days=1)
+    return day
+
+
+def hv_close_run(bars: list[dict], symbol: str) -> tuple[list[float], date | None]:
+    """从最近已收盘日向前取连续有效收盘价，不跨缺值、重复日或交易日断档。"""
+    if not bars or not isinstance(bars[-1], dict):
+        return [], None
+    if kline_last_bar_in_progress(bars, symbol):
+        bars = bars[:-1]
+    closes: list[float] = []
+    as_of = newer = None
+    dated = any(isinstance(b, dict) and any(k in b for k in ('time', 'timestamp', 'date')) for b in bars)
+    us = symbol.upper().split('.')[-1] == 'US'
+    for bar in reversed(bars):
+        if not isinstance(bar, dict):
+            break
+        price = to_float(bar.get('close'))
+        if price is None or price <= 0:
+            break
+        if dated:
+            day = bar_market_date(bar.get('time') or bar.get('timestamp') or bar.get('date'), symbol)
+            if day is None or (us and not us_trading_day(day)):
+                break
+            if newer and (day >= newer or (us and day != previous_us_session(newer))):
+                break
+            as_of = as_of or day
+            newer = day
+        closes.append(price)
+    return closes[::-1], as_of
+
+
+def hv_window(bars: list[dict], symbol: str, window: int) -> dict:
+    closes, day = hv_close_run(bars, symbol)
+    n = min(window, max(0, len(closes) - 1))
+    hv = calc_hv(closes[-window - 1:]) if n == window else None
+    return {'historical_volatility': hv, 'hv_returns': n, 'hv_complete': hv is not None,
+            'hv_as_of': day.isoformat() if day else None, 'hv_dates_verified': day is not None}
+
+
 def us_early_close(d: date) -> bool:
     """按 NYSE/Cboe 规则推算美股是否 13:00 ET 提前收盘(半日市)。
 
@@ -1869,9 +2009,18 @@ def get_intraday(symbol: str, date: str | None = None, session: str = "intraday"
     if date:
         args += ["--date", date]  # YYYYMMDD
     data = run_cli(*args)
-    if is_empty(data) or not isinstance(data, list):
-        return []
-    return normalize_records(data)
+    if isinstance(data, dict):
+        data = data.get('timeshares')
+    return normalize_records(data) if isinstance(data, list) else []
+
+
+def get_history_bars(symbol: str, day: date, period: str, session: str = 'intraday') -> list[dict]:
+    """仅接受请求交易日对应的未复权 K 线。"""
+    target = day.isoformat()
+    data = run_cli('kline', 'history', symbol, '--period', period, '--start', target,
+                   '--end', target, '--session', session, '--adjust', 'none')
+    return [bar for bar in normalize_records(data) if bar_market_date(
+        bar.get('time') or bar.get('timestamp') or bar.get('date'), symbol) == day]
 
 
 def get_depth(symbol: str) -> dict:
@@ -2072,8 +2221,9 @@ def kline_last_bar_in_progress(bars: list[dict] | None, symbol: str = "US",
 # 旧版 CLI 曾返回接近零的固定 theta。保留原始值，由 get_option_quote 判别并标记来源。
 
 
-def build_lbr_option_symbol(ticker: str, expiry: str, strike: float, option_type: str) -> str:
-    """构造 Longbridge calc-index 使用的期权代码。
+def build_lbr_option_symbol(ticker: str, expiry: str, strike: float, option_type: str,
+                            *, row: dict | None = None) -> str:
+    """优先取链上的代码，缺失时构造 Longbridge calc-index 使用的期权代码。
 
     ⚠️ 与 OCC 标准不同:行权价×1000 后不补零。
     例: MSFT 2026-08-21 485.0 Call → MSFT260821C485000.US(OCC 则是 MSFT260821C00485000)
@@ -2082,6 +2232,10 @@ def build_lbr_option_symbol(ticker: str, expiry: str, strike: float, option_type
     cp = "C" if ot in ("CALL", "C") else ("P" if ot in ("PUT", "P") else None)
     if cp is None:
         raise ValueError(f"option_type 必须是 CALL/PUT/C/P,收到 {option_type!r}")
+    if row:
+        code = _listed_code(row, 'call' if cp == 'C' else 'put')
+        if code:
+            return code
     return f"{ticker.upper()}{expiry[2:4]}{expiry[5:7]}{expiry[8:10]}{cp}{int(round(strike * 1000))}.US"
 
 
@@ -2135,7 +2289,7 @@ def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float | None = None
         raise ValueError("range 必须为有限正数")
     if max_strikes is not None and max_strikes <= 0:
         raise ValueError("max-strikes 必须为正整数")
-    chain = get_option_chain(underlying, expiry)
+    chain = get_option_chain(underlying, expiry, enrich=False)
     ticker, _ = parse_underlying(underlying)
     strikes = sorted({s for r in chain if r.get("standard") is not False
                       and (s := to_float(r.get("strike"))) is not None and s > 0})
@@ -2151,17 +2305,16 @@ def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float | None = None
     if max_strikes is not None and price and len(strikes) > max_strikes:
         strikes = sorted(sorted(strikes, key=lambda s: abs(s - price))[:max_strikes])
 
-    contracts = []
-    for s in strikes:
-        contracts.append(build_lbr_option_symbol(ticker, expiry, s, "CALL"))
-        contracts.append(build_lbr_option_symbol(ticker, expiry, s, "PUT"))
-    metrics = get_option_contract_metrics(contracts, fields="oi,iv,delta,gamma")
+    by_strike = {to_float(row.get('strike')): row for row in chain}
+    codes = {(s, side): build_lbr_option_symbol(ticker, expiry, s, side, row=by_strike.get(s))
+             for s in strikes for side in ('CALL', 'PUT')}
+    metrics = get_option_contract_metrics(list(codes.values()), fields='oi,iv,delta,gamma')
 
     strike_map: dict[float, dict] = {}
     calls, puts = [], []
     for s in strikes:
-        cm = metrics.get(build_lbr_option_symbol(ticker, expiry, s, "CALL"), {})
-        pm = metrics.get(build_lbr_option_symbol(ticker, expiry, s, "PUT"), {})
+        cm = metrics.get(codes[s, 'CALL'], {})
+        pm = metrics.get(codes[s, 'PUT'], {})
         c_oi = nonnegative_count(cm.get("oi"))
         p_oi = nonnegative_count(pm.get("oi"))
         strike_map[s] = {
@@ -2189,7 +2342,7 @@ def get_chain_oi(underlying: str, expiry: str, near_atm_pct: float | None = None
         "truncated": total_strikes > len(strikes),
         "strike_range": [strikes[0], strikes[-1]] if strikes else None,
         "oi_contracts_valid": valid,
-        "oi_contracts_missing": len(contracts) - valid,
+        "oi_contracts_missing": len(codes) - valid,
         "oi_coverage_pct": round(50 * valid / total_strikes, 2) if total_strikes else None,
     }
 

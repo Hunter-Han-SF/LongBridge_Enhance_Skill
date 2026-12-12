@@ -27,7 +27,6 @@ from common import (  # noqa: E402
     build_lbr_option_symbol,
     build_occ_code,
     days_to_years,
-    get_option_chain,
     get_option_contract_metrics,
     get_underlying_price,
     get_underlying_price_info,
@@ -39,6 +38,7 @@ from common import (  # noqa: E402
     run_cli,
     to_float,
 )
+from common import get_option_chain_rows as get_option_chain  # noqa: E402
 
 _GREEKS = ('delta', 'gamma', 'theta', 'vega', 'rho')
 
@@ -84,13 +84,7 @@ def get_quote(
     ticker, _ = parse_underlying(underlying)
     occ = build_occ_code(ticker, expiry, strike, option_type)
 
-    lbr_sym = build_lbr_option_symbol(ticker, expiry, strike, option_type)
-    try:
-        data = run_cli("option", "quote", lbr_sym)
-    except LongbridgeCliError:
-        data = []
-    native = next((row for row in data if isinstance(row, dict) and row.get('symbol') == lbr_sym),
-                  {}) if isinstance(data, list) else {}
+    # 单腿只查原始档位，避免为一个合约补查全链。
     try:
         chain = get_option_chain(underlying, expiry)
     except LongbridgeCliError:
@@ -109,6 +103,13 @@ def get_quote(
                 chain_row = r
                 break
 
+    lbr_sym = build_lbr_option_symbol(ticker, expiry, strike, option_type, row=chain_row)
+    try:
+        data = run_cli('option', 'quote', lbr_sym)
+    except LongbridgeCliError:
+        data = []
+    native = next((row for row in data if isinstance(row, dict) and row.get('symbol') == lbr_sym),
+                  {}) if isinstance(data, list) else {}
     iv = None
     last = None
     if chain_row:
