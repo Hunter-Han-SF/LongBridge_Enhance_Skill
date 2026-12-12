@@ -19,9 +19,9 @@
 | 本 skill 脚本 | CLI 命令 | 对应 Futu | 说明 |
 |---|---|---|---|
 | `get_option_expiration.py` | `option chain <UL>` | `get_option_expiration_date` | 到期日列表 |
-| `get_option_chain.py` | `option chain <UL> --date` | `get_option_chain` | 某到期日的行权价 + IV + 价格 |
+| `get_option_chain.py` | `option chain <UL> --date` 和批量 `option quote` | `get_option_chain` | 标准行权价、IV、价格、成交量与补价覆盖情况 |
 | `get_option_volume.py` | `option volume` / `volume daily` | `get_option_market_statistic` | 实时/每日 Call-Put 成交量 + **P/C 比率**(原生!) |
-| `resolve_option_code.py` | `build_occ_code` + chain 验证 | `resolve_option_code` | 构造 OCC 代码(Longbridge chain 不返回 symbol) |
+| `resolve_option_code.py` | `build_occ_code` + chain 验证 | `resolve_option_code` | 构造供展示的 OCC 代码，长桥原生代码见 `call_symbol` 和 `put_symbol` |
 | `get_option_quote.py`(原生部分) | `option quote` 和 `calc-index`，均使用长桥合约代码 | `get_option_quote` | 获取成交价、IV、OI 和原生 Greeks |
 
 ### 🟡 B 档:计算(10 个脚本)
@@ -36,8 +36,8 @@
 | `calc_option_pnl.py` | chain last price | `get_option_strategy_analysis`(损益) | 到期损益曲线/盈亏平衡/最大盈亏 |
 | `get_option_strategy.py` | chain + 现价 | `get_option_strategy` | 生成 11 种买方/卖方/中性策略腿（支持 `--delta`、`--width`、`--with-pnl`、`--check-liquidity`） |
 | `get_iv_history.py` | 每日累积 + 问股自动补录 | `get_option_underlying_his_volatility` | **本地累积**（支持批量 `--watchlist`/`--positions`、`LBR_IV_HISTORY_DIR` 与日常问股静默补录） |
-| `calc_iv_rank.py` | iv_history + 1年HV30代理 | `get_option_underlying_overview`(IV_RANK) | `(当前-最低)/(最高-最低)`；样本不足时默认提供 `hv_52w_proxy`（`--strict` 关闭） |
-| `calc_iv_percentile.py` | iv_history + 1年HV30代理 | `get_option_underlying_overview`(IV_PERCENTILE) | 低于当前 IV 天数占比；样本不足时默认提供 `hv_52w_proxy`（`--strict` 关闭） |
+| `calc_iv_rank.py` | 本地 IV 和滚动 HV30 代理 | `get_option_underlying_overview`(IV_RANK) | `(当前−最低)/(最高−最低) × 100`，样本不足时可提供 `hv_52w_proxy` |
+| `calc_iv_percentile.py` | 本地 IV 和滚动 HV30 代理 | `get_option_underlying_overview`(IV_PERCENTILE) | 此前可比交易日中低于当前 IV 的天数占比，样本不足时可提供 `hv_52w_proxy` |
 
 ### 🔴 C 档:不支持(Longbridge 无数据源)
 
@@ -55,11 +55,13 @@
 
 ---
 
-## 已知限制（历史样本，不代表本次验证当前接口）
+## 已知限制与实测范围
 
 ### 1. 单合约报价的代码格式
 
-早期使用补零的 OCC 代码查询 `option quote` 得到空数组。2026-12-12 使用 CLI 0.31.2 复核时，`longbridge option quote NVDA261218C128000.US` 返回该合约的成交价、IV 和 OI。长桥合约代码使用行权价乘 1000 后的整数和 `.US` 后缀，见 `build_lbr_option_symbol()`。
+早期使用补零的 OCC 代码查询 `option quote` 得到空数组。2026-12-12 使用 CLI 0.31.2 复核时，`longbridge option quote NVDA261218C128000.US` 返回该合约的成交价、IV 和 OI。
+
+0.7.2 优先使用 `call_symbol`、`put_symbol`。链上代码可能采用不同的合约根，例如 `B1VDA261218C151000.US`。缺少代码时，单合约及 OI 查询仍可用 `build_lbr_option_symbol()` 构造常规代码。全链补价只查询有挂牌代码的缺项，每批最多 50 份。`coverage` 和每侧 `*_quote_fields` 报告补价情况。
 
 单合约脚本用 `calc-index` 获取原生 Greeks，逐项用 BS 补算缺值。`backfilled_greeks` 和 `missing_greeks` 分别列出补算项和仍然缺失的项。模型未计股息和提前行权。
 
@@ -68,7 +70,9 @@
 longbridge option chain AAPL.US --date 2026-07-01 → []
 ```
 **影响**:IV Rank / IV Percentile / IV 时间序列无法靠回溯历史 chain 得到。
-**解决**:`get_iv_history.py` 采用**本地累积模式**（支持问股每日静默补录、`--watchlist`/`--positions` 批量采集及 `LBR_IV_HISTORY_DIR` 目录自定义），按市场日期采集恒定30日期限 IV(总方差插值，不外推)。旧的非恒定期限记录仍保留，但不计入 Rank/Percentile；本次采集失败时不把旧值作为当前。本地样本不足 20 天时，`calc_iv_rank.py` 与 `calc_iv_percentile.py` 默认使用过去 1 年滚动 `HV30` 提供冷启动代理分位（`hv_52w_proxy`，不冒充真实历史 IV，`--strict` 可强制报错）；采集时间并不证明上游报价实时。
+`get_iv_history.py` 使用本地累积模式，支持问股自动采集、`--watchlist`、`--positions` 和 `LBR_IV_HISTORY_DIR`。美股开盘前和休市日跳过写入。自动采集可在收盘后更新盘中样本。未提供报价时间时，行情新鲜度标为 `unknown`。
+
+Rank 和 Percentile 仅计恒定 30 日期限的可比交易日。盘前或休市时只接受最近应有交易日的本地观测。可比样本不足 20 个时，默认提供最近 20 至 252 个滚动 HV30 样本的代理参考，`--strict` 可禁用。详见 [0.7.2 数据质量与验证记录](../docs/fixes-2026-12-12-v072.md)。
 
 ### 3. 港股期权可能不支持
 ```
@@ -80,6 +84,10 @@ longbridge option volume daily 700.HK → {"stats": []}
 
 ### 4. P/C 比率仅美股
 `option volume daily` 仅支持美股 OPRA。
+
+0.8.0 仪表盘的期权方向分取美股实时成交量 P/C。任一侧缺失或 Call 成交量为零，方向分不计这一项。
+IV/HV 另列为波动率相对定价，不影响正股方向。历史技术回测只用日 K，完整仪表盘回放只使用当时保存的因子。
+详见 [评分和回测说明](../docs/feat-2026-12-12-v080.md)。
 
 ### 5. IV 数值形式
 chain 的 IV 字段是小数（0.214 = 21.4%），calc-index 的样本为百分数字符串（如 `22.40%`）。公共封装按端点转换为小数，显示字段再转成百分比（`iv_pct`）。

@@ -250,7 +250,7 @@ class TestVwapTrendIndependentOfOpen(unittest.TestCase):
         orig = gva.get_intraday
         try:
             rows = [{"price": f"{100 + i * 0.01:.2f}", "avg_price": "100.00",
-                     "timestamp": 1793701800 + i * 60}
+                     "timestamp": 1793716200 + i * 60}  # 2026-11-03 09:30 ET 起
                     for i in range(70)]
             rows[0]["avg_price"] = ""          # 开盘档缺失(旧代码会因此不给趋势)
             rows[-31]["avg_price"] = "99.00"   # 30 个一分钟间隔 → 上行

@@ -1,4 +1,4 @@
-"""自选股/持仓批量扫描器(Batch Scanner: --fast 快速形态/技术扫雷 + --full 六维聚合)。
+"""自选股/持仓批量扫描器，--fast 检查形态和技术指标，--full 增加完整仪表盘。
 
 特性:
   1. 一次批量 `quote` 预热行情并回填进程内 CLI 缓存;大盘 Regime 仅评估一次后全批共享
@@ -8,7 +8,7 @@
 
 用法:
     python scan_watchlist.py                          # 扫描全部美股自选(--fast)
-    python scan_watchlist.py --group 核心池 --full    # 指定自选分组跑完整六维仪表盘
+    python scan_watchlist.py --group 核心池 --full    # 指定自选分组跑完整仪表盘
     python scan_watchlist.py --positions --capital 50000
     python scan_watchlist.py AAPL.US MSFT.US NVDA.US --capital 50000
     python scan_watchlist.py --only-setups --json
@@ -67,6 +67,7 @@ from common import (  # noqa: E402
     to_float,
 )
 from get_market_regime import assess_market_regime  # noqa: E402
+from signal_model import load_model  # noqa: E402
 
 
 def _nearest_earnings_days(symbol: str, market: str, today) -> int | None:
@@ -161,6 +162,9 @@ def _scan_one_symbol(
     max_pos_pct: float,
     max_stop_pct: float,
     lookback: int,
+    record: bool = False,
+    model: dict | None = None,
+    regimes: dict | None = None,
 ) -> dict:
     sym = meta["symbol"]
     _, mkt = parse_underlying(sym)
@@ -230,14 +234,13 @@ def _scan_one_symbol(
             except Exception:
                 tech_sc = None
 
-        comp_sc = sig_label = None
-        if latest_valid and mode == "full":
+        d_res: dict = {}
+        if latest_valid and mode == 'full':
             try:
-                d_res = dashboard_analyze(sym, include_regime=include_regime, quiet=True)
-                comp_sc = d_res.get("composite_score")
-                sig_label = d_res.get("signal")
-            except Exception:
-                comp_sc = None
+                d_res = dashboard_analyze(sym, include_regime=include_regime, quiet=True, record=record,
+                                          model=model, shared_regime=(regimes or {}).get(mkt))
+            except Exception as exc:
+                d_res = {'error': str(exc)[:100], 'record_status': 'error' if record else 'disabled'}
 
         sizing = None
         if capital is not None or assets_by_currency is not None:
@@ -275,8 +278,19 @@ def _scan_one_symbol(
             "context": er["context"],
             "technical_score": tech_sc,
             "technical_label": tech_label,
-            "composite_score": comp_sc,
-            "signal": sig_label,
+            'composite_score': d_res.get('composite_score'),
+            'signal': d_res.get('signal'),
+            'directional_score': d_res.get('directional_score'),
+            'directional_signal': d_res.get('directional_signal'),
+            'as_of': d_res.get('as_of'),
+            'observed_at': d_res.get('observed_at'),
+            'volatility_score': d_res.get('volatility_score'),
+            'event_risk_score': d_res.get('event_risk_score'),
+            'score_quality': d_res.get('data_quality'),
+            'capital_flow': d_res.get('capital_flow'),
+            'calibration': d_res.get('calibration'),
+            'record_status': d_res.get('record_status'),
+            'dashboard_error': d_res.get('error') or d_res.get('record_error'),
             "matched": er["matched"] if latest_valid else [],
             "latest_bar_valid": latest_valid,
             "intraday_bar": intraday,
@@ -321,9 +335,9 @@ def _sort_items(items: list[dict], sort_by: str, mode: str) -> list[dict]:
 
         if sort_by == "tech":
             return (0, -(tech if tech is not None else -999.0), -(rr if rr is not None else -999.0))
-        if sort_by == "composite":
-            score_v = comp if comp is not None else (tech if tech is not None else -999.0)
-            return (0, -score_v, -(rr if rr is not None else -999.0))
+        if sort_by in ('composite', 'direction'):
+            score_v = comp if sort_by == 'composite' else it.get('directional_score')
+            return (0, -(score_v if score_v is not None else -1.0), -(rr if rr is not None else -999.0))
         if sort_by == "change":
             return (0, -(chg if chg is not None else -999.0))
         if sort_by == "rr":
@@ -331,7 +345,9 @@ def _sort_items(items: list[dict], sort_by: str, mode: str) -> list[dict]:
 
         # actionable(默认): 命中买点且无硬阻断优先 → 再按无硬阻断与评分降序
         clean_setup = bool(matched) and not triggered and (rr is None or rr >= 1.0)
-        primary_score = comp if (mode == "full" and comp is not None) else (tech if tech is not None else -1.0)
+        primary_score = comp if mode == 'full' else tech
+        if primary_score is None:
+            primary_score = -1.0
         return (
             0,
             0 if clean_setup else 1,
@@ -364,7 +380,11 @@ def scan_watchlist(
     lookback: int = 60,
     include_regime: bool = True,
     output_json: bool = False,
+    record: bool = False,
+    model: dict | None = None,
 ) -> dict:
+    if mode != 'full' and (record or model is not None or sort_by in ('direction', 'composite')):
+        raise ValueError('信号记录、权重文件及方向或综合排序需要 --full')
     validate_sizing_inputs(capital, risk_pct, max_pos_pct)
     universe = _resolve_universe(
         symbols=symbols,
@@ -419,7 +439,7 @@ def scan_watchlist(
                    mode=mode, include_regime=include_regime, capital=capital,
                    mixed_currency=len(currencies) > 1, assets_by_currency=assets_by_currency,
                    risk_pct=risk_pct, max_pos_pct=max_pos_pct,
-                   max_stop_pct=max_stop_pct, lookback=lookback)
+                   max_stop_pct=max_stop_pct, lookback=lookback, record=record, model=model, regimes=regimes)
     max_w = max(1, min(int(workers or 4), len(universe), 6))
     if max_w == 1:
         results = [scan(meta) for meta in universe]
@@ -451,6 +471,8 @@ def scan_watchlist(
         "capital": eff_cap,
         "currency": cap_currency if eff_cap is not None else None,
         "market_regimes": regimes or None,
+        'recorded_count': sum(r.get('record_status') == 'recorded' for r in results),
+        'dashboard_error_count': sum(bool(r.get('dashboard_error')) for r in results),
         "items": sorted_items,
     }
 
@@ -458,7 +480,7 @@ def scan_watchlist(
         print_json(out)
         return out
 
-    mode_lbl = "完整六维(--full)" if mode == "full" else "快速扫雷(--fast)"
+    mode_lbl = '完整仪表盘(--full)' if mode == 'full' else '快速扫雷(--fast)'
     print(f"🔎 批量扫描 [{mode_lbl}]  共 {len(results)} 只  |  命中买点 {setup_cnt} 只  |  触发不买 {blocked_cnt} 只")
     for m, reg in regimes.items():
         if isinstance(reg, dict) and reg.get("regime") != "unknown":
@@ -495,7 +517,7 @@ def scan_watchlist(
             continue
         src = f"({r['source_label']})" if r.get("price_source") != "regular" else ""
         chg_s = f"{r['change_pct']:+.2f}%" if r.get("change_pct") is not None else "-"
-        sc_v = r.get("composite_score") if mode == "full" and r.get("composite_score") is not None else r.get("technical_score")
+        sc_v = r.get('composite_score') if mode == 'full' else r.get('technical_score')
         sc_s = f"{sc_v:.0f}" if sc_v is not None else "-"
         if mode == "full" and r.get("signal"):
             sc_s = f"{sc_s} {r['signal'][:2]}"
@@ -519,6 +541,12 @@ def scan_watchlist(
             "止损/盈亏比": stop_s,
             "财报": earn_s,
         }
+        if mode == 'full':
+            for key, label in [('directional_score', '方向'), ('volatility_score', '波动'), ('event_risk_score', '事件')]:
+                row[label] = r[key] if r.get(key) is not None else '-'
+            row['覆盖'] = f"{r['score_quality']['coverage_pct']}%" if r.get('score_quality') else '-'
+            if record:
+                row['快照'] = r.get('record_status') or '-'
         if has_sizing:
             row["建议股数"] = (f"{r['recommended_shares']}股" if r.get('recommended_shares') is not None
                            and (r.get('position_sizing') or {}).get('status') == 'ok' else '-')
@@ -527,6 +555,10 @@ def scan_watchlist(
         rows.append(row)
 
     cols = ["代码", "现价", "涨跌%", "背景", "评分", "买点", "不买阻断", "止损/盈亏比"]
+    if mode == 'full':
+        cols[5:5] = ['方向', '波动', '事件', '覆盖']
+        if record:
+            cols.append('快照')
     if has_sizing:
         cols.append("建议股数")
     if has_pos:
@@ -548,7 +580,9 @@ if __name__ == "__main__":
     modes.add_argument("--mode", choices=["fast", "full"], default="fast", help="扫描深度")
     modes.add_argument("--full", action="store_const", dest='mode', const='full', help="等价于 --mode full")
     modes.add_argument("--fast", action="store_const", dest='mode', const='fast', help="等价于 --mode fast")
-    parser.add_argument("--sort", choices=["actionable", "tech", "composite", "change", "rr"],
+    parser.add_argument('--record', action='store_true', help='完整扫描时记录收盘信号')
+    parser.add_argument('--model', help='完整扫描时使用回测导出的权重 JSON')
+    parser.add_argument("--sort", choices=["actionable", "tech", "composite", "direction", "change", "rr"],
                         default="actionable", help="排序方式(默认 actionable 买点无阻断优先)")
     parser.add_argument("--only-setups", action="store_true", help="仅显示命中买点结构(B1-B9)的标的")
     parser.add_argument("--limit", type=int, default=30, help="最多扫描标的数(默认 30)")
@@ -581,6 +615,8 @@ if __name__ == "__main__":
             max_stop_pct=args.max_stop_pct,
             lookback=args.lookback,
             include_regime=not args.no_regime,
+            record=args.record,
+            model=load_model(args.model) if args.model else None,
             output_json=args.output_json,
         )
     except Exception as e:

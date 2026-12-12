@@ -1,7 +1,7 @@
+import unittest
 from contextlib import redirect_stdout
 from datetime import date
 from io import StringIO
-import unittest
 from unittest.mock import patch
 
 from scripts.flow import get_short_sale as short
@@ -104,7 +104,7 @@ class AuditMarketDataTests(unittest.TestCase):
         self.assertIn("偏卖", trades.analyze("TEST.US", output_json=True)["tail_mood"])
 
     def test_vwap_exact_time_not_row_offset(self):
-        base = 1700000000
+        base = 1699972200  # 2023-11-14 09:30 ET
         rows = [{"price": 100, "avg_price": 99, "timestamp": base},
                 {"price": 102, "avg_price": 101, "timestamp": base + 1800}]
         patch.object(vwap, "get_intraday", return_value=rows).start()

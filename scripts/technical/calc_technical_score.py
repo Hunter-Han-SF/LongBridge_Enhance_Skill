@@ -25,8 +25,8 @@ import sys
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import print_error, print_json  # noqa: E402
 from calc_indicators import compute_all  # noqa: E402
+from common import print_error, print_json  # noqa: E402
 
 
 def _score_trend(ind: dict) -> tuple[float, list[str]]:
@@ -42,10 +42,9 @@ def _score_trend(ind: dict) -> tuple[float, list[str]]:
         elif ma5 > ma20 or ma5 > ma60:
             s += 8
             notes.append("MA 部分修复 +8")
-    if ma20 and price:
-        if price > ma20:
-            s += 5
-            notes.append("价格在 MA20 上方 +5")
+    if ma20 and price and price > ma20:
+        s += 5
+        notes.append("价格在 MA20 上方 +5")
     h = macd_d.get("hist")
     if h is not None:
         if h > 0:
@@ -159,7 +158,13 @@ def _score_position(ind: dict) -> tuple[float, list[str]]:
 
 def score(symbol: str, count: int = 300, output_json: bool = False,
           quiet: bool = False) -> dict:
-    ind = compute_all(symbol, count=count)
+    return score_indicators(symbol, compute_all(symbol, count=count), output_json=output_json, quiet=quiet)
+
+
+def score_indicators(symbol: str, ind: dict, *, output_json: bool = False, quiet: bool = True) -> dict:
+    """按给定时点指标打分，回测不查询行情或当前市场状态。"""
+    if ind.get('latest_bar_valid') is False:
+        raise ValueError('最新日 K 无效，暂停技术面评分')
     if ind["bars"] < 60:
         raise ValueError("技术面评分至少需要 60 根有效 K 线")
     dims = {
@@ -171,6 +176,9 @@ def score(symbol: str, count: int = 300, output_json: bool = False,
     raw = sum(d[0] for d in dims.values())
     # 当日未收盘时量比(5 分)无法评估:按可得满分折算,避免盘中总分被系统性压低 5 分
     basis = 95 if ind.get("intraday_bar") else 100
+    if ind.get('position_52w_complete') is False:
+        basis -= 10
+        dims['位置'][1].append('52 周窗口不足，未计入可得满分')
     total = round(raw / basis * 100, 1)
     if total >= 70:
         label = "🔥 强势"
@@ -184,6 +192,10 @@ def score(symbol: str, count: int = 300, output_json: bool = False,
     result = {
         "symbol": symbol,
         "price": ind["price"],
+        'as_of': ind.get('as_of'),
+        'dropped_bars': ind.get('dropped_bars'),
+        'position_52w_complete': ind.get('position_52w_complete'),
+        'position_window_bars': ind.get('position_window_bars'),
         "technical_score": total,
         "label": label,
         "max_score": 100,
@@ -203,10 +215,12 @@ def score(symbol: str, count: int = 300, output_json: bool = False,
     if quiet:
         return result
 
-    print(f"{symbol} 技术面综合评分")
+    print(f"{symbol} 技术面综合评分，截至 {result['as_of'] or '日期未知'}")
     print(f"  总分: {total}/100  {label}")
-    if result["intraday_bar"]:
-        print("  (当日 K 线未收盘: 量比未计分,总分按可得满分 95 折算;OBV / MFI 截至上一根收盘)")
+    if result['intraday_bar']:
+        print('  当日 K 线未收盘，量比未计分，OBV / MFI 截至上一根收盘')
+    if basis != 100:
+        print(f'  总分按可得满分 {basis} 折算')
     for name, d in dims.items():
         print(f"  [{name}] {d[0]:.0f} 分")
         for n in d[1]:

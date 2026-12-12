@@ -29,17 +29,35 @@ sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import (  # noqa: E402
+    bar_market_date,
     get_kline_adjusted,
     kline_last_bar_in_progress,
+    previous_us_session,
     print_display_table,
     print_error,
     print_json,
     to_float,
+    us_trading_day,
 )
 from indicators import (  # noqa: E402
-    atr, bollinger, cci, donchian, ema, kdj, macd, mfi, max_drawdown,
-    obv, position_in_range, roc, rsi, sma, sma_series, total_return,
-    volume_ratio, williams_r,
+    atr,
+    bollinger,
+    cci,
+    donchian,
+    ema,
+    kdj,
+    macd,
+    max_drawdown,
+    mfi,
+    obv,
+    position_in_range,
+    roc,
+    rsi,
+    sma,
+    sma_series,
+    total_return,
+    volume_ratio,
+    williams_r,
 )
 
 MA_PERIODS = (5, 10, 20, 60, 120, 250)
@@ -53,14 +71,59 @@ def _ma_position(price: float, ma: float | None) -> str:
     return "上方 🟢" if price > ma else "下方 🔴"
 
 
+def _daily_rows(klines: list[dict], symbol: str) -> tuple[list, dict]:
+    if not klines:
+        raise ValueError(f'无 K 线数据({symbol})')
+    # 缺量只影响量能指标。价格或日期无效时保留原始末行身份。
+    rows = []
+    dated = any(isinstance(k, dict) and any(f in k for f in ('time', 'date', 'timestamp')) for k in klines)
+    day = previous_day = None
+    for i, bar in enumerate(klines):
+        k = bar if isinstance(bar, dict) else {}
+        day = bar_market_date(k.get('time') or k.get('timestamp') or k.get('date'), symbol)
+        if day and previous_day and day <= previous_day:
+            raise ValueError(f'日 K 日期重复或乱序({day})')
+        previous_day = day or previous_day
+        close, high, low, opening = (to_float(k.get(key)) for key in ('close', 'high', 'low', 'open'))
+        if (close is None or high is None or low is None or opening is None or low <= 0
+                or not (low <= close <= high and low <= opening <= high) or (dated and not day)):
+            continue
+        rows.append((close, high, low, to_float(k.get('volume')), day, i))
+    latest_valid = bool(rows and rows[-1][5] == len(klines) - 1)
+    quality = {
+        'symbol': symbol, 'bars_received': len(klines), 'bars': len(rows),
+        'dropped_bars': len(klines) - len(rows), 'latest_bar_valid': latest_valid,
+        'as_of': rows[-1][4].isoformat() if rows and rows[-1][4] else None,
+        'latest_bar_date': day.isoformat() if day else None,
+    }
+    return rows, quality
+
+
+def _full_year(rows: list, symbol: str, received: int) -> bool:
+    if len(rows) < 252 or rows[-252][5] != received - 252:
+        return False
+    if not symbol.upper().endswith('.US'):
+        return True
+    dates = [r[4] for r in rows[-252:]]
+    if not all(dates) or not us_trading_day(dates[-1]):
+        return False
+    return all(dates[i - 1] == previous_us_session(dates[i]) for i in range(1, len(dates)))
+
+
 def compute_all(symbol: str, count: int = 300) -> dict:
     """拉取前复权 K 线并计算全套指标。返回结构化 dict(供其他脚本复用)。"""
-    klines = get_kline_adjusted(symbol, count=count)
-    # 价格指标保留有效 OHLC；成交量缺失只影响依赖成交量的窗口。
-    rows = [(to_float(k.get("close")), to_float(k.get("high")),
-             to_float(k.get("low")), to_float(k.get("volume")))
-            for k in klines]
-    rows = [r for r in rows if all(x is not None for x in r[:3])]
+    return compute_from_bars(symbol, get_kline_adjusted(symbol, count=count))
+
+
+def compute_from_bars(symbol: str, klines: list[dict], *, closed: bool = False) -> dict:
+    """实时分析和历史回放共享。回放调用方须只传截至信号日已收盘的 K 线。"""
+    rows, quality = _daily_rows(klines, symbol)
+    if not quality['latest_bar_valid']:
+        unavailable = dict.fromkeys(('high', 'low', 'position', 'near_high', 'near_low'))
+        return {**quality, 'price': None, 'signals': [], 'unavailable_reason': '最新日 K 价格或日期无效',
+                'obv': dict.fromkeys(('obv', 'slope_20', 'rising_20')), 'position_52w': unavailable,
+                'position_52w_complete': False, 'position_window_bars': 0, 'volume_ratio': None,
+                'mfi14': None, 'rsi14': None, 'atr14': None, 'ma': dict.fromkeys(f'ma{p}' for p in MA_PERIODS)}
     closes = [r[0] for r in rows]
     highs = [r[1] for r in rows]
     lows = [r[2] for r in rows]
@@ -71,8 +134,7 @@ def compute_all(symbol: str, count: int = 300) -> dict:
     # 当日未收盘的 bar:价格照用(盘中值),成交量未定 —— 半天的量拿去算量比会一律
     # 判成「缩量」(2026-11-24 实测 09:30 ET 刚开盘时量比 0.07)。量比因此不可得;
     # 依赖成交量存量的 OBV / MFI 改按已收盘的 K 线算(截至上一根收盘)。
-    intraday = bool(kline_last_bar_in_progress(klines, symbol)
-                    and rows[-1][0] == to_float(klines[-1].get("close")))
+    intraday = not closed and kline_last_bar_in_progress(klines, symbol)
     if intraday:
         vols[-1] = None
     used = len(closes) - 1 if intraday else len(closes)
@@ -89,18 +151,24 @@ def compute_all(symbol: str, count: int = 300) -> dict:
     k9 = kdj(highs, lows, closes)
     boll = bollinger(closes)
     a = atr(highs, lows, closes)
-    ob = (obv(closes_v, vols_v) if None not in vols_v and any(v > 0 for v in vols_v[-20:])
+    valid_vols = [v for v in vols_v if v is not None]
+    ob = (obv(closes_v, valid_vols) if len(valid_vols) == used and any(valid_vols[-20:])
           else {"obv": None, "slope_20": None, "rising_20": None})
-    mfi_window = vols_v[-14:]
-    ratio_window = vols[-6:]  # 含最后一根:当日未收盘时最后一根的量为 None → 量比不可得
-    pos = position_in_range(highs, lows, closes)
+    mfi_window = [v for v in vols_v[-14:] if v is not None]
+    ratio_window = [v for v in vols[-6:] if v is not None]
+    actual_range = position_in_range(highs, lows, closes)
+    window = min(252, len(rows))
+    complete = _full_year(rows, symbol, len(klines))
+    pos = actual_range if complete else dict.fromkeys(actual_range)
     dc = donchian(highs, lows, 20)
     prior_dc = donchian(highs[:-1], lows[:-1], 20)
 
     indicators = {
-        "symbol": symbol,
-        "price": price,
-        "bars": len(closes),
+        **quality,
+        'price': price,
+        'position_window_bars': window,
+        'position_52w_complete': complete,
+        'position_actual': actual_range,
         "ma": mas,
         "ema": emas,
         "macd": m,
@@ -110,9 +178,10 @@ def compute_all(symbol: str, count: int = 300) -> dict:
         "atr14": a,
         "atr_pct": (a / price * 100) if a is not None and price > 0 else None,
         "obv": ob,
-        "mfi14": (mfi(highs_v, lows_v, closes_v, vols_v)
-                  if None not in mfi_window and any(v > 0 for v in mfi_window) else None),
-        "volume_ratio": volume_ratio(ratio_window) if None not in ratio_window else None,
+        # MFI 的第一根仅提供前一日典型价格，从第二根开始使用成交量。
+        'mfi14': (mfi(highs_v[-15:], lows_v[-15:], closes_v[-15:], [0.0, *mfi_window])
+                  if len(mfi_window) == 14 and any(mfi_window) else None),
+        'volume_ratio': volume_ratio(ratio_window) if len(ratio_window) == 6 else None,
         "intraday_bar": intraday,
         "roc20": roc(closes, 20),
         "williams_r14": williams_r(highs, lows, closes),
@@ -148,7 +217,7 @@ def _detect_signals(closes: list[float], mas: dict, m: dict, k9: dict,
     for i in range(max(1, len(closes) - 5), len(closes)):
         a0, b0 = s5[i - 1], s20[i - 1]
         a1, b1 = s5[i], s20[i]
-        if None not in (a0, b0, a1, b1):
+        if a0 is not None and b0 is not None and a1 is not None and b1 is not None:
             if a0 <= b0 and a1 > b1:
                 sig.append("🟢 MA5/MA20 金叉(近5根)")
             elif a0 >= b0 and a1 < b1:
@@ -202,7 +271,11 @@ def show_indicators(symbol: str, count: int = 300, output_json: bool = False) ->
         print_json(ind)
         return ind
 
+    if not ind['latest_bar_valid']:
+        print(f"{symbol} {ind['unavailable_reason']}，指标 N/A，暂停信号，最近有效日 {ind['as_of'] or '未知'}")
+        return ind
     print(f"{symbol} 技术指标全景(现价 {ind['price']},{ind['bars']} 根日K,前复权)")
+    print(f"  截至 {ind['as_of'] or '日期未知'}，原始 {ind['bars_received']} 根，剔除 {ind['dropped_bars']} 根")
     if ind.get("intraday_bar"):
         print("  ⚠️ 最后一根为当日未收盘 K 线: 价格类指标为盘中值;成交量未定,量比不计算,"
               "OBV / MFI 按已收盘 K 线(截至上一根收盘)")
@@ -253,9 +326,10 @@ def show_indicators(symbol: str, count: int = 300, output_json: bool = False) ->
     ]
     print_display_table(rows, columns=["指标", "值"])
     print()
-    p52 = ind["position_52w"]
-    print("【位置】")
-    print(f"  52周区间: {_format(p52['low'], '.2f')} ~ {_format(p52['high'], '.2f')},当前位于 {_format(p52['position'], '.1f')}% 分位")
+    p52 = ind['position_actual']
+    label = '52周' if ind['position_52w_complete'] else f"最近 {ind['position_window_bars']} 根有效日 K"
+    print('【位置】')
+    print(f"  {label}区间: {_format(p52['low'], '.2f')} ~ {_format(p52['high'], '.2f')},当前位于 {_format(p52['position'], '.1f')}% 分位")
     print(f"  区间最大回撤: {ind['max_drawdown']*100:.1f}%  累计收益: {ind['total_return_pct']:+.1f}%")
     print()
     print(f"【信号】(共 {len(ind['signals'])} 条)")

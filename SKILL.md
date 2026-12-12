@@ -8,18 +8,18 @@ description: |
   ⑥技术面(MA/MACD/RSI/KDJ/BOLL/ATR/OBV/量比/52周/信号/评分/相对强度/Beta/服务端quant)
   ⑦基本面(估值分位/分析师评级/目标价/EPS预测/财务健康/股息/多股对比/业务分部/行业排行/共识/公司行动/经营回顾/公司档案)
   ⑧日内微观(VWAP/盘口压力/逐笔价格方向/量价分布Volume Profile)
-  ⑨买卖决策仪表盘 ⑩选股器(预设策略/自定义指标条件筛选)。
+  ⑨买卖决策仪表盘/资金分位/信号回测/权重校准 ⑩选股器(预设策略/自定义指标条件筛选)。
   信号源:内部人交易(SEC Form 4)/13F机构持仓/基金持仓/机构股东/指数成分/AH溢价。
   Triggers: 期权策略,straddle,spread,butterfly,collar,iron condor,credit spread,option chain,put call ratio,capital flow,order flow,short sale,
   earnings calendar,market temperature,expected move,risk reversal,screener,warrant,insider,POC,
   隐含波动率,做空,均线,金叉,死叉,超买超卖,支撑阻力,52周新高,技术分析,市盈率,ROE,毛利率,净利率,
   负债率,自由现金流,股息率,收息,筹码分布,买卖盘,选股,筛选,低估值选股,权证,认购证,认沽证,
   高管买卖,股东变动,成分股,板块轮动,同行对比,营收拆分,分红日历,合股,IPO申购,暗盘,基石投资者,
-  CPI,PMI,该买吗,该卖吗,买卖信号,多空对照
+  CPI,PMI,该买吗,该卖吗,买卖信号,多空对照,backtest,样本外,最大回撤,盈亏比
 license: MIT
 metadata:
   author: community
-  version: "0.7.1"
+  version: "0.8.0"
   risk_level: read_only
   requires_login: true
   default_install: true
@@ -62,7 +62,8 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 
 ## 能力边界(重要)
 
-0.7.1 的行为变化、回归用例和长桥行情复核见 [风险与计算修复记录](docs/fixes-2026-12-12-v071.md)。
+本版用法及长桥实测见 [0.8.0 评分与样本外回测](docs/feat-2026-12-12-v080.md)。
+历史记录见 [0.7.2 数据质量](docs/fixes-2026-12-12-v072.md) 和 [0.7.1 风险与计算](docs/fixes-2026-12-12-v071.md)。
 
 - **期权部分**:实现 A 档(原生)+ B 档(计算),不实现 C 档(期权逐笔异动/0DTE —— Longbridge 无数据源)。
   详见 [references/capability-map.md](references/capability-map.md)。
@@ -73,7 +74,7 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 
 0.6.0 已按离线回归验证本地计算；历史 CLI 样本不证明当前服务端契约。全部修复及升级注意事项见 [审计修复记录](docs/audit-fixes-2026-11-03.md)。0.6.1 修复 calc-index theta 死值（自动 BS 补算 + `theta_source` 溯源）及 chain 同行权价重复行，实证与设计见 [theta 死字段修复记录](docs/fixes-2026-11-10-theta-dead-field.md)。0.6.2 修复五项实盘验证的高优先级问题：chain 重复行权价改在 `get_option_chain` 入口统一合并(此前仅 get_option_quote 自保，其余按行权价取首个匹配行的脚本会随机拿到零值/垃圾值)、入场规则支撑阻力聚类(高低点分开、簇宽受限、按区间取止损与目标)、财务健康科目名的币种后缀匹配、IV/HV 期限对齐、分析师共识取最新快照与共识目标价，见 [0.6.2 修复记录](docs/fixes-2026-11-24-high-priority.md)。0.6.3 修复六项中优先级问题:盘中未收盘 K 线的成交量不再用于量比(技术指标、技术评分、入场规则)、期权到期损益的零成交腿不再按零成本、常规时段之外的现价取延长时段最新价并标注来源、半日市不再被 D12 当作休市日、美股空头成交占比不再套用港股阈值或参与仪表盘计分、盘口可见档位不足时不下结论,见 [0.6.3 修复记录](docs/fixes-2026-11-25-medium-priority.md)。0.6.4 修复低优先级审计项:GEX 改用合约 IV 的 BS gamma 优先(避免服务端 3 位小数把虚值腿舍入成 0)、组合 Greeks 传导 `theta_source` 拒绝 `dead_zero` 伪有利衰减、A/H 溢价日期改用港股时区、估值同行排名改取 `industry-valuation dist` 全行业数据、Put/Call 墙与剖面自适应间距、美股规则半日市 T 按 13:00 ET 收盘、温度档位统一为 70/50/30、异动榜涨跌幅百分比格式化,见 [0.6.4 修复记录](docs/fixes-2026-11-25-low-priority.md)。0.6.5 修复美股盘前实盘抽检（`AAPL.US`/`MSFT.US`/`BRK.B.US`）发现的四组问题:`get_trade_stats` 服务端 50 档截断防护与全样本买卖比、`get_option_volatility`/`analyze_buy_sell` 跳过尚无 IV 的新挂牌周链并统一前复权 HV、美股节假日与延长时段边界（`VWAP --session all`、异动打分延长时段涨跌幅、Expected Move/期限结构常规时段 ATM 对齐）、多点号代码与窄止损告警及选股器 `--count`,见 [0.6.5 实盘抽检修复记录](docs/fixes-2026-11-25-us-live-spotcheck.md)。0.6.6 新增大盘环境引擎 `get_market_regime.py`（`.VIX.US`+`SPY`/`QQQ`+3星Tier-1宏观）并接入买卖仪表盘/简报/入场军规，修复 `get_macro_calendar` 星级与日期，打通 `check_entry_rules` 的 `B8`/`D11`/`D6` 自动分诊及 `longbridge 0.32.0` 批量容错,见 [0.6.6 开发记录](docs/feat-2026-11-25-v066-regime-macro-autorules.md)。0.6.7 新增进程内只读 CLI TTL 缓存（默认 15s，`LBR_CACHE_TTL=0` 可关闭）与并发锁节流、批量自选股/持仓扫描器 `scan_watchlist.py`（`--fast`/`--full`），并为 `check_entry_rules.py` 与扫描器接入按单笔风险%与仓位上限算股数的风险定仓计算器（支持 `--capital` 与只读 `--use-account`）,见 [0.6.7 开发记录](docs/feat-2026-11-25-v067-scanner-cache-sizing.md)。0.7.0 新增期权卖方三策略（`BULL_PUT_SPREAD`/`BEAR_CALL_SPREAD`/`IRON_CONDOR`）、目标 Delta 选腿（`--delta`/`--width`）、批量 OI 流动性检视（`--check-liquidity`）与内联损益/胜率评估（`--with-pnl`），并接入问股每日静默自动记录 30D IV、`get_iv_history.py` 自选/持仓批量采集及 `calc_iv_rank`/`calc_iv_percentile` 1 年滚动 `HV30` 冷启动过渡与断档提示（`--strict` 可关）,见 [0.7.0 开发记录](docs/feat-2026-11-25-v070-option-sellers-iv-coldstart.md)。
 1. `option quote` 可用长桥合约代码查询。返回字段因权限、到期日和 CLI 版本而异。单合约脚本会结合 `calc-index`、链上数据和 BS 补算结果。
-2. **`option chain` 无法查历史** → IV Rank/Percentile 靠 `get_iv_history.py` 本地累积（问股顺手补录+自选批量），样本不足 20 天时默认以 1 年滚动 `HV30` 代理分位冷启动过渡（`--strict` 可要求严格历史）
+2. **`option chain` 无法查历史**。IV Rank 和 Percentile 使用本地美股交易日样本。可比样本不足 20 个时默认提供滚动 `HV30` 参考，`--strict` 可关闭。
 3. **仅支持美股 OPRA** → 港股/A 股期权数据可能为空(港股衍生品用 `warrant` 涡轮)
 4. **P/C 比率仅美股** → `option volume daily` 不支持港股
 5. `calc-index` 可按合约查询 OI 和原生 Greeks。Wall、单到期日 GEX 和 Max Pain 回退到成交量时，要求每档标准合约双侧成交量完整且全链有成交。持仓 P/C 只按 OI 计算。
@@ -94,7 +95,8 @@ earnings calendar,market temperature,expected move,risk reversal,order flow,
 ## 前提条件
 
 1. **longbridge CLI** 已安装并登录(`longbridge auth login`)
-2. **Python 3.8+**，仅需标准库，无需 longport SDK。0.7.1 离线测试已在 Windows 的 Python 3.8.10 和 3.13.15 上通过。
+2. **Python 3.8+**，仅需标准库，无需 longport SDK。
+   0.8.0 在 Windows Python 3.8.10 和 3.13.15 上均通过 583 项离线测试。
 3. 期权模块需账户开通 **OPRA 期权行情权限**(其余模块不需要;基本面/日内/技术面仅需股票行情)
 
 环境检查:
@@ -115,7 +117,7 @@ python scripts/check_env.py
 ├── technical/   # ⑥ 技术面(指标库/综合评分/相对强度/服务端quant)
 ├── fundamental/ # ⑦ 基本面(估值/评级/财务/股息/对比/分部/行业/共识/公司档案/信号源)
 ├── intraday/    # ⑧ 日内微观(VWAP/盘口/逐笔/量价分布)
-├── decision/    # ⑨ 买卖决策(方向评分与事件风险仪表盘 + 入场纪律28条军规)
+├── decision/    # ⑨ 买卖决策(仪表盘、收盘快照、信号回测、批量扫描和入场纪律)
 └── screener/    # ⑩ 选股器(预设策略/自定义条件)
 ```
 运行示例:
@@ -148,7 +150,7 @@ python scripts/quote/get_option_oi.py MSFT.US [--date 2026-09-18] [--range 0.25]
 ```bash
 python scripts/quote/get_option_chain.py AAPL.US --date 2026-09-18 [--near-atm 313] [--json]
 ```
-- 部分到期日只返回行权价和合约代码。使用前检查 `call_iv`、`put_iv`、`call_last`、`put_last`、`call_vol`、`put_vol` 是否可用。
+- 链上有代码且报价不全时按代码分批补查 `option quote`。`coverage` 汇总缺值，`call_quote_fields`、`put_quote_fields` 标记补入字段。缺少有效 IV 的合约不参与目标 Delta 选腿。
 - `--near-atm 313` 只显示现价 ±20% 范围
 
 #### 获取期权成交量与 P/C 比率
@@ -181,7 +183,7 @@ python scripts/quote/get_option_quote.py AAPL.US 2026-08-14 315 CALL [--rate 0.0
 python scripts/quote/get_option_volatility.py AAPL.US [--expiry 2026-09-18] [--hv-days 30] [--json]
 ```
 - IV 取自 chain,HV 用 K 线自算(年化)。**期限对齐**:默认取剩余期限最接近 HV 窗口的到期日(30 个交易日收益 ≈ 43.5 个自然日),不取最近到期日;指定 `--expiry` 而不给 `--hv-days` 时 HV 窗口自动对齐该到期日
-- 给出 IV/HV 比率 + 贵贱判断(JSON 含 `iv_days`/`hv_days`;两者期限相差过大时给出 `tenor_warning`,此时贵贱判断仅供参考)
+- HV30 需要 31 个连续有效收盘价，跳过尚未收盘的日 K。查看 `hv_returns`、`hv_complete`、`hv_as_of` 和 `hv_dates_verified`。样本不足或 HV 为零时暂停 IV/HV 比率和贵贱判断。期限差异见 `tenor_warning`。
 
 #### 波动率微笑/偏度
 ```bash
@@ -200,15 +202,15 @@ python scripts/quote/get_iv_history.py --positions
 # 只读不追加
 python scripts/quote/get_iv_history.py AAPL.US --no-append
 ```
-- ⚠️ Longbridge 不提供历史 IV,靠本地累积(`~/.lbr_iv_history/<symbol>.json`，可用 `LBR_IV_HISTORY_DIR` 定制路径；日常运行 `analyze_buy_sell` / `get_option_volatility` / `analyze_iv_crush` / `get_option_strategy` 查美股时亦会每日首次静默顺手记录，`LBR_AUTO_IV_RECORD=0` 可关闭)
+- 长桥不提供历史 IV，数据保存在 `~/.lbr_iv_history/<symbol>.json`，可用 `LBR_IV_HISTORY_DIR` 定制目录。美股盘前、周末和规则休市日不写入。交易日盘中首次自动采集，收盘后再次查询可更新同日记录。`LBR_AUTO_IV_RECORD=0` 关闭自动采集。`capture_status` 报告手动采集结果。
 - 选 ATM 行权价用常规时段的 last(chain 的 IV 是上一常规时段的),盘前/盘后/夜盘运行时不拿延长时段价去配
 
 #### IV Rank
 ```bash
 python scripts/quote/calc_iv_rank.py AAPL.US [--min-points 20] [--strict] [--json]
 ```
-- 采集恒定 30 日 ATM IV，以总方差作期限插值。默认至少 20 个可比观测日，Rank/Percentile 要求本次成功采集，旧口径记录保留但不参与计算。
-- 本地样本不足 `min-points` 时默认提供 **1 年滚动 30 日 HV (`hv_52w_proxy`) 过渡分位与 `VRP = IV - HV`**（保持 `iv_rank=None`，绝不冒充真实历史 IV；`--strict` 可强制报错）；若样本存在 `>14` 天断档会输出 `coverage_warning`。
+- 以总方差插值得到恒定 30 日 ATM IV。每个交易日保留一个可比观测，收盘后样本优先。休市和盘前只允许使用最近应有交易日的有效样本，查看 `as_of`。缺少该日记录时暂停分位。
+- 默认至少需要 20 个可比交易日。不足时用最近 20 至 252 个滚动 HV30 样本提供 `hv_52w_proxy` 和 `VRP = IV - HV`。实际样本数见 `rolling_samples`。真实分位字段保留为空，`--strict` 禁用代理。
 
 #### IV Percentile
 ```bash
@@ -430,13 +432,13 @@ python scripts/sentiment/get_macro_data.py --code 30771936 --count 12 [--json]  
 python scripts/technical/calc_indicators.py AAPL.US [--count 300] [--json]
 ```
 - MA5/10/20/60/120/250、EMA、MACD、RSI、KDJ、BOLL、ATR、OBV、MFI、量比、ROC、Williams %R、CCI、52周位置、最大回撤(前复权 K 线计算)。量比以最新量除以前五根均量，基准排除最新一根；缺量保留不可用。盘中运行时最后一根是当日未收盘的 K 线:价格类指标为盘中值,成交量未定,量比不计算(JSON `volume_ratio: null`、`intraday_bar: true`),OBV / MFI 按已收盘的 K 线计算
-- 信号:均线多空排列、MA5/20 与 MACD 金叉死叉、KDJ 超买卖、20日新高新低、年线上下
+- 查看 `as_of`、`latest_bar_valid`、`dropped_bars` 和 `position_window_bars`。末根日 K 无效时暂停信号和评分。52 周窗口不足时只展示 `position_actual`，不生成 52 周高低点信号。
 
 #### 技术面综合评分(0-100)
 ```bash
 python scripts/technical/calc_technical_score.py AAPL.US [--json]
 ```
-- 四维:趋势(30)/动量(25)/量能(20)/位置(25),≥70 强势 / 50-70 偏多 / 30-50 偏弱。当日 K 线未收盘时量比不计分,总分按可得满分 95 折算(JSON `raw_score` / `score_basis`),避免盘中总分被系统性压低 5 分
+- 评分包括趋势 30、动量 25、量能 20、位置 25。总分按可得满分 `score_basis` 折算。盘中量比未定时扣除 5 分的满分，52 周窗口不足时另扣除 10 分的满分。评级阈值为 70、50、30。
 
 #### 相对强度 + Beta(vs 大盘)
 ```bash
@@ -475,7 +477,7 @@ python scripts/fundamental/get_analyst_consensus.py AAPL.US [--json]
 ```bash
 python scripts/fundamental/get_financial_health.py AAPL.US [--json]
 ```
-- 按精确科目及匹配报告期计算财务比率。关键科目不足时显示覆盖缺口并保留待判断状态
+- 支持 `Gross Profit Margin`、`Liabilities(USD)` 等中英文精确科目。跨科目计算时核对报告期、期末日期和币种，无法匹配则暂停相关比率。
 - 科目按 `ranking_code` 或去掉币种后缀的名称匹配(实盘科目名形如 `营业收入(USD)`、`总资产(HKD)`;0.6.2 之前按裸名匹配,美股/港股均只剩毛利率、净利率、ROE 三项)
 
 #### 股息质量
@@ -564,7 +566,8 @@ python scripts/fundamental/get_shareholders.py AAPL.US [--count 15] [--json]
 ```bash
 python scripts/intraday/get_vwap_analysis.py AAPL.US [--date 20260819] [--session intraday|all] [--json]
 ```
-- 现价 vs VWAP 偏离、有效配对样本上方占比和覆盖率；覆盖低于80%或不足两点不判断强弱。30分钟趋势需精确时间匹配，日内区间来自分时采样；盘前/未开盘默认返回上一交易日常规时段并提示，查看延长时段实时分时加 `--session all`
+- 指定历史日期时优先使用分时均价。分时为空、日期不符或末值无效时，用同日分钟 K 累计成交额除以累计成交量，标记 `source=kline_history_1m`。30 分钟趋势需要精确时间匹配。
+- `coverage_pct` 是价格和均价的配对率，`time_coverage_pct` 是美股常规时段分钟完整率，`volume_coverage_pct` 是分钟量与日线量之比。时间完整仍可能遗漏成交。配对或时间覆盖低于 80% 时暂停强弱判断。延长时段请用 `--session all`。
 
 #### 盘口买卖压力
 ```bash
@@ -626,18 +629,44 @@ python scripts/quote/get_warrant.py --issuers                          # 发行�
 
 ### 🎯 跨模块旗舰
 
-#### 买卖决策仪表盘（五类方向输入 + 独立事件与大盘风险）
+#### 买卖决策仪表盘
+
 ```bash
-python scripts/decision/analyze_buy_sell.py AAPL.US [--no-regime] [--json]
+python scripts/decision/analyze_buy_sell.py AAPL.US --json
+python scripts/decision/analyze_buy_sell.py AAPL.US --no-regime --record
 ```
-- 技术面必须可用，方向维度有效权重至少为 60 才给信号。方向权重为技术 30、估值 15、资金 20、美股期权 10、分析师 15。财报在 7 天内（最多 7 分）与大盘环境逆风/3星核心宏观（`caution` 6 分 / `risk_off` 12 分，合计封顶 15 分）单独列示为事件风险扣分，只削弱偏多信号（最低降至 50），不参与方向覆盖；可用 `--no-regime` 跳过大盘检查。
-  - `[权重]` 方向评分:
-    - 技术(30)、估值(15)、资金(20)、美股期权(10)、分析师(15)
-  - 输出:
-    - 方向维度得分、覆盖权重、独立事件风险、多空对照与综合信号(看多/偏多/中性/偏空/看空)
+
+- `directional_score` 按技术 30、估值 15、资金 20、美股成交量 P/C 10、分析师 15 加权。
+  技术面必需，且有效基础权重须达到 60。`coverage_pct` 表示方向数据覆盖率，`data_quality` 列明缺项及限制。
+- 大单净流比例按该股此前 400 自然日内最多 252 个收盘样本排名。盘中或不足 20 个样本时按 `50 × (1 + 净流比例)` 计分。
+- `volatility_score` 越高代表 IV 相对同期限 HV 越贵，不推断涨跌。`event_risk_score` 衡量已知财报和大盘风险。
+  财报在 7 天内扣 7 分，大盘 `caution` 扣 6 分、`risk_off` 扣 12 分，合计封顶 15 分。
+  `composite_score` 仅削弱偏多方向，最多降至 50。`--no-regime` 跳过大盘。
 - 资金面的沽空部分只对港股计分(卖空成交占比 ≥30% 扣 10、≤10% 加 5);美股空头成交占比含做市对冲、不代表看空情绪,只展示并标明「不计分」
 - 现价为最新时段的价格:盘前/盘后/夜盘运行时取延长时段最新价,并标注来源和常规时段收盘价(JSON `underlying_price_source`)
 - 信号补充:内部人交易/13F变动/基金持仓可作额外独立参考(get_insider_trades 等)
+
+#### 收盘信号回测与权重校准
+
+```bash
+python scripts/decision/backtest_signals.py NVDA.US TSM.US MSFT.US \
+  --count 1000 --horizons 1,5,10,20
+python scripts/decision/backtest_signals.py --input bars.json --trades --json
+python scripts/decision/scan_watchlist.py NVDA.US TSM.US MSFT.US \
+  --full --sort direction --record
+python scripts/decision/backtest_signals.py NVDA.US --mode dashboard \
+  --horizons 5 --calibrate --model-out weights.json
+python scripts/decision/analyze_buy_sell.py NVDA.US --model weights.json
+```
+
+- 默认 `technical` 用截至信号日的 300 根前复权日 K 复算技术分。`--input` 只读本地 JSON，可完全离线。
+- `dashboard` 使用当时保存的因子，缺失日期跳过。只有用户要求留存信号时才加 `--record`，在交易日收盘后执行。
+  数据库默认为 `~/.lbr_signal_history/signals.sqlite3`。
+  可用 `LBR_SIGNAL_HISTORY_DIR` 改目录。此开关与 IV 记录相互独立。
+- 默认按信号日期前 70% 训练，`--split-date` 指定样本外起点。次日开盘入场，第 N 日收盘退出，单边成本默认 5 bp。
+  说明结果时同时报告持有期、笔数、累计收益、胜率、最大回撤、盈亏比与持有基准。少于 30 笔须提示样本不足。
+- `--calibrate` 仅用于仪表盘。每因子至少 30 个不同训练日期才参与校准。`--model-out` 要求单一持有期且目标文件不存在。
+  单票或完整扫描显式使用 `--model` 才加载。三股实测只验证技术信号，完整仪表盘和入场形态的收益仍待验证。
 
 #### 入场纪律检查器(28条军规) + 风险定仓计算器
 ```bash
@@ -656,6 +685,8 @@ python scripts/decision/scan_watchlist.py [--group 核心池] [--capital 50000] 
 python scripts/decision/scan_watchlist.py --positions --full --use-account
 python scripts/decision/scan_watchlist.py AAPL.US MSFT.US NVDA.US --only-setups
 ```
+
+- `--full` 支持 `--record`、`--model`、`--sort direction` 和 `--sort composite`。缺失综合分时保留空值。
 - `--fast` 扫描技术分、买点、止损盈亏比和财报。`--full` 增加仪表盘评分。并发扫描支持 `--json`，`--market CN` 包括 `.SH` 和 `.SZ`。`LBR_CACHE_TTL=0` 可关闭进程内行情缓存。
 - 手动资金按单一币种使用。扫描包含多个币种时，请分币种运行 `--capital`。`--use-account` 按币种分别查询净资产。资金或每手股数无法确认时，保留分析并在 `position_sizing.reason` 说明暂停原因。各标的建议独立计算，不能直接相加作为组合仓位。
 - 把纪律清单变成可执行判定:**下跌12不买(D1-D12) + 上涨6不买(U1-U6) +
@@ -723,10 +754,10 @@ python scripts/quote/calc_option_greeks.py '<复制的 legs JSON>'
 
 ### 工作流 3:跟踪 IV 与评估高/低波动（问股自动补录 + 批量自选 + 冷启动代理）
 ```bash
-# 方式A：日常问股（analyze_buy_sell/get_option_volatility/get_option_strategy）会自动补录当天 30D IV
+# 美股交易日开盘后，日常查询可自动采集 30D IV，收盘后可再更新
 # 方式B：一键补齐整个美股自选池或持仓（可配合 cron / /schedule 在收盘后定时跑）
 0 22 * * 1-5 python scripts/quote/get_iv_history.py --watchlist
-# 样本 <20 天时自动给出 1 年滚动 HV30 冷启动参考；满 20 天自动切回真实 IV Rank
+# 少于 20 个可比交易日时尝试使用滚动 HV30 参考，满 20 个后使用实际 IV Rank
 python scripts/quote/calc_iv_rank.py AAPL.US
 ```
 
@@ -896,7 +927,10 @@ longbridge-pro/
     │   ├── get_trade_flow.py           # 逐笔价格方向比 + 大单
     │   └── get_trade_stats.py          # 量价分布(POC/Value Area)
     ├── decision/              # ⑨ 买卖决策
-    │   ├── analyze_buy_sell.py         # 方向评分与事件风险仪表盘(旗舰)
+    │   ├── analyze_buy_sell.py         # 方向、波动率相对定价与事件风险
+    │   ├── backtest_signals.py         # 技术回测与仪表盘回放
+    │   ├── signal_history.py           # 本地收盘快照和资金分位
+    │   ├── signal_model.py             # 方向评分与训练期权重校准
     │   ├── check_entry_rules.py        # 入场纪律检查器(28条军规+风险定仓)
     │   └── scan_watchlist.py           # 自选股/持仓批量扫描器(--fast/--full)
     └── screener/              # ⑩ 选股器

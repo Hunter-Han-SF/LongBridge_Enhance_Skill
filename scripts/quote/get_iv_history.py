@@ -4,11 +4,11 @@
 
 ⚠️ 关键限制:Longbridge CLI 的 option chain 只返回实时数据,无法查询历史某天的 chain。
    因此本脚本采用"本地累积"模式:
-   - 每次运行时,把当天的恒定30日 ATM IV 追加到本地数据文件(~/.lbr_iv_history/<symbol>.json，
+   - 美股交易日开盘后把恒定 30 日 ATM IV 记录到本地文件(~/.lbr_iv_history/<symbol>.json，
      可通过环境变量 LBR_IV_HISTORY_DIR 自定义目录)
    - 支持单标的、多标的以及 --watchlist / --positions 批量采集
    - 日常问股(analyze_buy_sell / get_option_volatility / analyze_iv_crush / get_option_strategy)
-     每日首次查询某美股时也会静默顺手记录当天的恒定30日 ATM IV
+     交易日开盘后首次采集，收盘后再次查询时可更新同日盘中样本。
 
 用法:
     python get_iv_history.py AAPL.US                # 追加今天 + 显示历史
@@ -21,18 +21,21 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 
+import common  # noqa: E402
 from common import (  # noqa: E402
     LongbridgeCliError,
+    bar_market_date,
     calc_hv,
     days_to_years,
     get_batch_quotes,
@@ -42,13 +45,17 @@ from common import (  # noqa: E402
     get_stock_positions,
     get_underlying_price,
     get_watchlist_groups,
+    hv_close_run,
     is_equity_symbol,
     market_now,
+    previous_us_session,
     print_display_table,
     print_error,
     print_json,
     regular_session_price,
     to_float,
+    us_early_close,
+    us_trading_day,
 )
 
 _DEFAULT_HISTORY_DIR = os.path.join(os.path.expanduser("~"), ".lbr_iv_history")
@@ -79,24 +86,33 @@ def _history_path(symbol: str) -> str:
 
 def _load_history(symbol: str) -> list[dict]:
     path = _history_path(symbol)
-    if not os.path.isfile(path):
-        return []
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding='utf-8') as f:
             data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
+    except FileNotFoundError:
         return []
+    except (ValueError, OSError) as exc:
+        raise ValueError(f'无法读取 {symbol} IV 历史，已保留原文件') from exc
+    if not isinstance(data, list):
+        raise ValueError('IV 历史格式错误，已保留原文件')
+    return data
 
 
 def _save_history(symbol: str, data: list[dict]) -> None:
-    import pathlib as _pl
-    base_dir = _effective_history_dir()
-    with _SAVE_LOCK:
-        os.makedirs(base_dir, exist_ok=True)
-        # pathlib 写盘(文件名经 _history_path 白名单净化+穿越防护)
-        _pl.Path(_history_path(symbol)).write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 在同一文件系统中原子替换，读者不会看到半份 JSON。
+    directory = _effective_history_dir()
+    path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', dir=directory, delete=False, encoding='utf-8') as stream:
+            path = stream.name
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        os.replace(path, _history_path(symbol))
+    except OSError as exc:
+        raise ValueError(f'无法保存 {symbol} IV 历史') from exc
+    finally:
+        if path and os.path.exists(path):
+            os.unlink(path)
 
 
 IV_TENOR_DAYS = 30
@@ -119,18 +135,24 @@ def get_current_atm_iv(symbol: str) -> tuple[float | None, dict | None]:
             if row.get("standard") is False:
                 continue
             strike = to_float(row.get("strike"))
-            vols = [to_float(row.get(key)) for key in ("call_iv", "put_iv")]
-            vols = [vol for vol in vols if vol and vol > 0]
+            vols, stamps = [], []
+            for side in ('call', 'put'):
+                vol = to_float(row.get(f'{side}_iv'))
+                if vol and vol > 0:
+                    vols.append(vol)
+                    fields = row.get(f'{side}_quote_fields', [])
+                    stamp = row.get(f'{side}_iv_time', row.get('timestamp'))
+                    stamps.append(row.get(f'{side}_quote_time') if 'iv' in fields else stamp)
             if strike and strike > 0 and vols:
-                candidates.append((strike, sum(vols) / len(vols)))
+                candidates.append((strike, sum(vols) / len(vols), stamps))
         return min(candidates, key=lambda item: abs(item[0] - spot), default=None)
 
     def nearest(terms):
         for days, expiry in terms:
             point = sample(expiry)
             if point:
-                strike, vol = point
-                return {"expiry": expiry, "days": days, "strike": strike, "iv": vol}
+                strike, vol, stamps = point
+                return {'expiry': expiry, 'days': days, 'strike': strike, 'iv': vol, 'quote_times': stamps}
         return None
 
     left = nearest(sorted(((t, e) for t, e in terms if 0 < t <= IV_TENOR_DAYS), reverse=True))
@@ -153,6 +175,8 @@ def _record_date(record: dict) -> date | None:
     if not isinstance(record, dict):
         return None
     raw_date = record.get("date")
+    if not isinstance(raw_date, str):
+        return None
     try:
         parsed = date.fromisoformat(raw_date)
     except (TypeError, ValueError):
@@ -160,23 +184,104 @@ def _record_date(record: dict) -> date | None:
     return parsed if parsed.isoformat() == raw_date else None
 
 
+def _phase(now: datetime) -> str:
+    if not us_trading_day(now.date()):
+        return 'non_trading_day'
+    if now.time() < time(9, 30):
+        return 'pre_open'
+    close = time(13 if us_early_close(now.date()) else 16)
+    return 'after_close' if now.time() >= close else 'intraday'
+
+
+def _quote_freshness(sources: list[dict], day: date) -> str:
+    stamps = []
+    for source in sources:
+        times = source.get('quote_times') if isinstance(source, dict) else None
+        stamps.extend(times if isinstance(times, list) and times else [None])
+    if any(stamp not in (None, '') and bar_market_date(stamp, 'US') != day for stamp in stamps):
+        return 'mismatch'
+    return 'same_day' if stamps and all(stamps) else 'unknown'
+
+
+def _sample_priority(record: dict, day: date) -> int:
+    sources = record.get('source_expiries') or []
+    if not isinstance(sources, list) or _quote_freshness(sources, day) == 'mismatch':
+        return 0
+    # 旧记录没有时间时仍接受交易日样本，但不覆盖已确认的收盘后观测。
+    stamp = record.get('observed_at')
+    if not stamp:
+        return 1
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+        local = common.market_now('US', now=moment)
+    except (ValueError, OverflowError):
+        return 0
+    if local.date() != day:
+        return 0
+    return {'intraday': 1, 'after_close': 2}.get(_phase(local), 0)
+
+
 def comparable_iv_series(history: list[dict]) -> list[dict]:
-    """按观测日保留恒定期限样本，重复日期取最后一条有效记录。"""
+    """过滤周末、休市和盘前历史样本，同一交易日优先保留收盘后观测。"""
     if not isinstance(history, list):
         return []
-    series = {}
+    series, priorities = {}, {}
     for record in history:
         day = _record_date(record)
-        if day is None or record.get("tenor_days") != IV_TENOR_DAYS:
+        if day is None or not us_trading_day(day) or record.get('tenor_days') != IV_TENOR_DAYS:
             continue
-        iv = to_float(record.get("atm_iv_pct"))
-        if iv is not None and iv > 0:
+        iv = to_float(record.get('atm_iv_pct'))
+        priority = _sample_priority(record, day)
+        if iv and iv > 0 and priority and priority >= priorities.get(day, 0):
+            priorities[day] = priority
             series[day] = dict(record, atm_iv_pct=iv)
     return [series[day] for day in sorted(series)]
 
 
+def _capture(symbol: str, observed: datetime, *, automatic: bool) -> str:
+    phase = _phase(observed)
+    if phase in ('pre_open', 'non_trading_day'):
+        return phase
+    day = observed.date()
+
+    def already_recorded(rows):
+        today = [r for r in rows if _record_date(r) == day]
+        for row in comparable_iv_series(today):
+            priority = _sample_priority(row, day)
+            if priority == 2 and phase == 'intraday':
+                return True
+            if automatic and (priority == 2 or phase == 'intraday'):
+                return True
+        return False
+
+    if already_recorded(_load_history(symbol)):
+        return 'already_recorded'
+    iv, meta = get_current_atm_iv(symbol)
+    if not meta or not iv or not math.isfinite(iv) or iv <= 0 or meta.get('tenor_days') != IV_TENOR_DAYS:
+        return 'iv_unavailable'
+    sources = meta['source_expiries']
+    freshness = _quote_freshness(sources, day)
+    if freshness == 'mismatch':
+        return 'quote_date_mismatch'
+    if iv < 0.00005:
+        return 'iv_unavailable'
+    record = {'date': day.isoformat(), 'atm_iv_pct': round(iv * 100, 2),
+              'tenor_days': IV_TENOR_DAYS, 'source_expiries': sources,
+              'observed_at': observed.isoformat(), 'session': phase,
+              'quote_freshness': freshness}
+    with _SAVE_LOCK:
+        history = _load_history(symbol)
+        if already_recorded(history):
+            return 'already_recorded'
+        history = [r for r in history if _record_date(r) != day or r.get('tenor_days') != IV_TENOR_DAYS]
+        history.append(record)
+        history.sort(key=lambda x: _record_date(x) or date.min)
+        _save_history(symbol, history)
+    return 'recorded'
+
+
 def maybe_record_daily_iv(symbol: str) -> bool:
-    """机会式自动每日采集: 当今日恒定30日 ATM IV 尚未记录时静默落盘(<1ms 快速跳过已记标的)。
+    """交易日盘中采集一次，收盘后可更新一次。
 
     任何网络/鉴权/非美股/无期权异常均静默返回 False，绝不阻塞主分析流程。
     可通过环境变量 LBR_AUTO_IV_RECORD=0 关闭。单元测试默认隔离(未改目录时不写宿主目录)。
@@ -192,34 +297,7 @@ def maybe_record_daily_iv(symbol: str) -> bool:
                 and _HISTORY_DIR == _DEFAULT_HISTORY_DIR):
             return False
 
-        observed_at = market_now(sym)
-        today = observed_at.date().isoformat()
-        history = _load_history(sym)
-        if any(
-            isinstance(h, dict)
-            and h.get("date") == today
-            and h.get("tenor_days") == IV_TENOR_DAYS
-            and (to_float(h.get("atm_iv_pct")) or 0) > 0
-            for h in history
-        ):
-            return False
-
-        current_iv, meta = get_current_atm_iv(sym)
-        if current_iv is None or current_iv <= 0 or not meta:
-            return False
-
-        history = [h for h in history if not isinstance(h, dict) or h.get("date") != today]
-        history.append({
-            "date": today,
-            "atm_iv_pct": round(current_iv * 100, 2),
-            "tenor_days": meta["tenor_days"],
-            "source_expiries": meta["source_expiries"],
-            "observed_at": observed_at.isoformat(),
-            "quote_freshness": "unknown",
-        })
-        history.sort(key=lambda x: _record_date(x) or date.min)
-        _save_history(sym, history)
-        return True
+        return _capture(sym.upper(), market_now(sym), automatic=True) == 'recorded'
     except Exception:
         return False
 
@@ -232,27 +310,24 @@ def calc_hv_proxy_metrics(
     lookback_bars: int = 285,
     kline_fn=None,
 ) -> dict | None:
-    """基于过去约 1 年(252 交易日)滚动 30 日 HV 序列计算冷启动分位代理指标。"""
+    """按最近 20 至 252 个完整的滚动波动率样本计算代理分位。"""
+    if window < 2 or not math.isfinite(current_iv_pct) or current_iv_pct <= 0:
+        return None
     fetch_kline = kline_fn or get_kline_adjusted
     klines = fetch_kline(symbol, count=lookback_bars)
     if not isinstance(klines, list) or not klines:
         return None
-    closes = [
-        c for row in klines if isinstance(row, dict)
-        for c in [to_float(row.get("close"))]
-        if c is not None and math.isfinite(c) and c > 0
-    ]
+    closes, as_of = hv_close_run(klines, symbol)
+    closes = closes[-(window + 252):]
     if len(closes) < window + 20:
         return None
 
     rolling_hvs: list[float] = []
     for idx in range(window + 1, len(closes) + 1):
         hv = calc_hv(closes[idx - (window + 1):idx])
-        if hv is not None and math.isfinite(hv) and hv > 0:
-            rolling_hvs.append(round(hv * 100, 2))
-    if len(rolling_hvs) < 20:
-        return None
-
+        if hv is None or not math.isfinite(hv):
+            return None
+        rolling_hvs.append(hv * 100)
     hv_current = rolling_hvs[-1]
     hv_lo = min(rolling_hvs)
     hv_hi = max(rolling_hvs)
@@ -267,18 +342,35 @@ def calc_hv_proxy_metrics(
     hv_pct = round(sum(1 for v in rolling_hvs if v < current_iv_pct) / n * 100, 1)
     return {
         "hv_window_days": window,
+        'full_year': n == 252 and as_of is not None,
         "rolling_samples": n,
-        "hv_current_pct": hv_current,
-        "hv_low_pct": hv_lo,
-        "hv_high_pct": hv_hi,
+        "hv_as_of": as_of.isoformat() if as_of else None,
+        "hv_current_pct": round(hv_current, 2),
+        "hv_low_pct": round(hv_lo, 2),
+        "hv_high_pct": round(hv_hi, 2),
         "hv_median_pct": round(hv_median, 2),
         "hv_proxy_rank": hv_rank,
         "hv_proxy_percentile": hv_pct,
         "vrp_pct": round(current_iv_pct - hv_current, 2),
         "iv_hv_ratio": round(current_iv_pct / hv_current, 3) if hv_current > 0 else None,
-        "above_hv_52w_high": current_iv_pct > hv_hi,
-        "below_hv_52w_low": current_iv_pct < hv_lo,
+        'above_hv_52w_high': current_iv_pct > hv_hi if n == 252 and as_of else None,
+        'below_hv_52w_low': current_iv_pct < hv_lo if n == 252 and as_of else None,
     }
+
+
+def current_iv_series(hist: dict) -> tuple[list[dict], str | None]:
+    """只允许本次采集，或盘前、休市时最近应有交易日的已保存样本。"""
+    closed = hist.get('capture_status') in ('pre_open', 'non_trading_day')
+    if not hist.get('appended_today') and not closed:
+        raise ValueError('无法采集当前恒定30日 IV，历史样本保留')
+    observation = hist.get('observed_at')
+    day = hist.get('effective_date') or (observation[:10] if observation else None)
+    series = comparable_iv_series(hist.get('series', []))
+    if day:
+        series = [row for row in series if row['date'] <= day]
+    if not series or (day and series[-1]['date'] != day) or (closed and not day):
+        raise ValueError(f'当前参考交易日 {day} 没有有效的恒定30日 IV 样本')
+    return series, day
 
 
 def check_series_continuity(
@@ -304,45 +396,33 @@ def iv_history(
     output_json: bool = False,
     quiet: bool = False,
 ) -> dict:
+    symbol = symbol.strip().upper()
+    if append and (not symbol.endswith('.US') or not is_equity_symbol(symbol)):
+        raise ValueError('仅支持美股正股的 IV 采集')
     observed_at = market_now(symbol)
-    today = observed_at.date().isoformat()
+    day = observed_at.date()
+    status = _capture(symbol, observed_at, automatic=False) if append else 'read_only'
+    appended = status == 'recorded'
     history = _load_history(symbol)
-
-    # 追加今天
-    appended = False
-    if append:
-        current_iv, meta = get_current_atm_iv(symbol)
-        if current_iv is not None:
-            # 避免同一天重复追加(覆盖当天)
-            history = [h for h in history if not isinstance(h, dict) or h.get("date") != today]
-            history.append({"date": today, "atm_iv_pct": round(current_iv * 100, 2),
-                            "tenor_days": meta["tenor_days"],
-                            "source_expiries": meta["source_expiries"],
-                            "observed_at": observed_at.isoformat(), "quote_freshness": "unknown"})
-            history.sort(key=lambda x: _record_date(x) or date.min)
-            _save_history(symbol, history)
-            appended = True
-
-    if not history:
-        raise ValueError(
-            f"无历史 IV 数据。首次运行已尝试记录今天({today}),"
-            "请多运行几次(建议每日)积累序列后再计算 IV Rank/Percentile。"
-        )
-
-    dates = sorted(day for row in history for day in [_record_date(row)] if day is not None)
-    comparable = comparable_iv_series(history)
+    # 休市和盘前，分位计算只能复用最近一个应有交易日的真实记录。
+    effective_day = previous_us_session(day) if _phase(observed_at) in ('non_trading_day', 'pre_open') else day
+    comparable = [r for r in comparable_iv_series(history) if r['date'] <= effective_day.isoformat()]
+    current = comparable[-1] if (comparable and comparable[-1]['date'] == effective_day.isoformat()) else {}
+    dates = sorted(d for row in history for d in [_record_date(row)] if d is not None)
     result = {
         "symbol": symbol,
         "data_points": len(history),
         "date_range": f"{dates[0]} ~ {dates[-1]}" if dates else None,
         "comparable_points": len(comparable),
         "other_records": len(history) - len(comparable),
-        "observed_at": observed_at.isoformat() if appended else None,
-        "quote_freshness": "unknown",
+        'capture_status': status,
+        'effective_date': effective_day.isoformat(),
+        'observed_at': current.get('observed_at'),
+        'quote_freshness': current.get('quote_freshness', 'unknown'),
         "appended_today": appended,
         "history_file": _history_path(symbol),
         "series": history,
-        "note": "Longbridge 不提供历史 IV,新样本为恒定30日 ATM IV，旧样本保留但不可直接比较。观测时间为采集时间，行情新鲜度未知。",
+        'note': '可比序列只计美股交易日的恒定 30 日 ATM IV。休市和盘前不追加。采集时刻与各期限报价时间分别记录。',
     }
 
     if output_json:
@@ -354,11 +434,11 @@ def iv_history(
 
     print(f"{symbol} ATM IV 历史(本地累积 {len(history)} 个点)")
     print(f"  区间: {result['date_range']}")
-    print(f"  {'✓ 已追加今天数据' if appended else '(未追加,--no-append)'}")
+    print(f"  采集状态 {status}，参考交易日 {effective_day}")
     print(f"  文件: {_history_path(symbol)}")
     print(f"  可比恒定30日样本 {len(comparable)} 条，其他记录 {result['other_records']} 条")
     if appended:
-        print(f"  观测时间: {result['observed_at']}，行情新鲜度未知")
+        print(f"  观测时间 {result['observed_at']}，报价日期校验 {result['quote_freshness']}")
     if comparable:
         ivs = [row["atm_iv_pct"] for row in comparable]
         print(f"  恒定30日 IV 区间: {min(ivs)}% ~ {max(ivs)}%  均值 {round(sum(ivs)/len(ivs), 2)}%")
@@ -413,23 +493,26 @@ def batch_iv_history(
     skipped: list[str] | None = None,
 ) -> dict:
     """批量采集或读取多只美股正股的恒定30日 ATM IV 历史。"""
-    clean_syms = [str(s).strip() for s in (symbols or []) if str(s or "").strip()]
+    clean_syms = list(dict.fromkeys(str(s).strip().upper() for s in (symbols or []) if str(s or '').strip()))
     if not clean_syms:
         raise ValueError("未解析到支持期权的美股正股代码(.US)")
 
-    if append and len(clean_syms) > 1:
+    warmup_warning = None
+    if append and len(clean_syms) > 1 and _phase(market_now('US')) in ('intraday', 'after_close'):
         try:
             get_batch_quotes(clean_syms)
-        except LongbridgeCliError as e:
-            if "auth login" in str(e):
+        except (LongbridgeCliError, OSError, ValueError) as exc:
+            if 'auth login' in str(exc):
                 raise
-        except Exception:
-            pass
+            warmup_warning = '批量行情预取失败，改用逐票查询'
 
     def _collect_one(sym: str) -> dict:
         try:
             hist = iv_history(sym, append=append, output_json=False, quiet=True)
-            comp = comparable_iv_series(hist.get("series", []))
+            comp = [r for r in comparable_iv_series(hist.get('series', []))
+                    if r['date'] <= hist.get('effective_date', '9999-12-31')]
+            if append and hist.get('capture_status') in ('iv_unavailable', 'quote_date_mismatch'):
+                return {'symbol': sym, 'ok': False, 'error': hist['capture_status']}
             curr_iv = comp[-1]["atm_iv_pct"] if comp else None
             delta_iv = round(curr_iv - comp[-2]["atm_iv_pct"], 2) if len(comp) >= 2 and curr_iv is not None else None
             return {
@@ -439,6 +522,8 @@ def batch_iv_history(
                 "delta_iv_pct": delta_iv,
                 "comparable_points": hist["comparable_points"],
                 "data_points": hist["data_points"],
+                'capture_status': hist.get('capture_status'),
+                'as_of': comp[-1]['date'] if comp else None,
                 "appended_today": hist["appended_today"],
                 "date_range": hist["date_range"],
                 "history_file": hist["history_file"],
@@ -457,11 +542,12 @@ def batch_iv_history(
     failed_rows = [r for r in rows if not r["ok"]]
     result = {
         "mode": "batch",
+        'warmup_warning': warmup_warning,
         "total": len(clean_syms),
         "succeeded": len(ok_rows),
         "failed": len(failed_rows),
         "skipped_non_us": list(skipped or []),
-        "appended": append,
+        'appended': any(r.get('appended_today') for r in ok_rows),
         "history_dir": _effective_history_dir(),
         "results": rows,
         "note": "恒定30日 ATM IV 批量采集/读取结果，仅覆盖美股正股(.US)。",

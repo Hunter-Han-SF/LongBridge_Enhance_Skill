@@ -56,6 +56,9 @@ _ACCOUNT_MAP = {
     "revenue": "revenue",
     "net income": "net_profit",
     "gross margin": "gross_margin",
+    "gross profit margin": "gross_margin",
+    "net income margin": "net_margin",
+    "liabilities": "total_liabilities",
     "net margin": "net_margin",
     "total assets": "total_assets",
     "total liabilities": "total_liabilities",
@@ -76,9 +79,18 @@ _RANKING_CODE_MAP = {
     "roe": "roe",
     "net_profit_margin": "net_margin",
     "total_assets": "total_assets",
+    "total_liabilities": "total_liabilities",
+    "gross_profit_margin": "gross_margin",
     "leverage": "leverage",
 }
-_CURRENCY_SUFFIX = re.compile(r"[\s]*[(（]\s*[A-Za-z]{3}\s*[)）]\s*$")
+_CURRENCY_SUFFIX = re.compile(r"[\s]*[(（]\s*([A-Za-z]{3})\s*[)）]\s*$")
+
+
+def _currency(acc: dict, latest: dict) -> str | None:
+    match = _CURRENCY_SUFFIX.search(str(acc.get('name') or ''))
+    codes = {str(value).strip().upper() for value in (
+        match.group(1) if match else None, acc.get('currency'), latest.get('currency')) if value}
+    return 'conflict' if len(codes) > 1 else next(iter(codes), None)
 
 
 def _account_key(acc: dict) -> tuple[str | None, str]:
@@ -111,6 +123,8 @@ def _flatten(report: dict) -> dict:
                         "yoy_pct": to_float(latest.get("yoy")),
                         "period": latest.get("period", ""),
                         "year": latest.get("year"),
+                        "currency": _currency(acc, latest),
+                        "fp_end": str(latest.get('fp_end') or ''),
                         "period_type": (latest.get("period_type") or latest.get("report_type")
                                         or acc.get("period_type") or acc.get("report_type")),
                         "name": name,
@@ -145,7 +159,9 @@ def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict
     def same_period(left, right):
         left, right = items.get(left, {}), items.get(right, {})
         period = left.get("period")
-        if not period or period != right.get("period"):
+        if (not period or period != right.get("period") or left.get('currency') == 'conflict'
+                or left.get('currency') != right.get('currency')
+                or left.get('fp_end') != right.get('fp_end')):
             return False
         year = re.search(r"(?:19|20)[0-9]{2}", str(period))
         year_in_period = year.group() if year else None
@@ -196,7 +212,7 @@ def analyze(symbol: str, output_json: bool = False, quiet: bool = False) -> dict
     result = {
         "symbol": symbol,
         "period": rows[0]["备注"],
-        "items": {k: v for k, v in items.items()},
+        "items": items,
         "computed": {"debt_ratio_pct": debt_ratio, "earnings_quality_pct": earnings_quality},
         "table": rows,
         "greens": greens, "reds": reds, "scored_metrics": scored,

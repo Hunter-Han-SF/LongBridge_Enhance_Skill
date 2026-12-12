@@ -3,7 +3,7 @@
 本文档记录各增强模块(异动/资金流/日历/情绪/技术面/基本面/日内微观/决策)对 Longbridge CLI 的
 封装细节、字段映射和实测限制。对标 [capability-map.md](capability-map.md)(期权部分)。
 
-当前本地实现为0.6.0；CLI字段样例主要来自2026年8月的历史采样。本次未验证实时服务器契约，历史观测不得当成当前接口保证。当前修复与验证见 [审计记录](../docs/audit-fixes-2026-11-03.md)。
+本文包含历史 CLI 样例，字段可能随版本及行情权限变化。参考 [0.6.0 审计记录](../docs/audit-fixes-2026-11-03.md) 和 [0.7.2 数据质量与验证记录](../docs/fixes-2026-12-12-v072.md)。
 
 ---
 
@@ -17,11 +17,12 @@ OBV(20期回归斜率)/MFI/量比/ROC/Williams %R/CCI/唐奇安/52周位置/最�
 实现约定:
 - EMA 种子 = 前 n 个的 SMA;KDJ 种子 K=D=50;BOLL 用总体方差(ddof=0)
 - Beta 基于与基准按真实市场日期对齐后的日收益(US 默认 SPY / HK 2800 / A股 510300)；缺日期拒绝对齐，Beta=0保留。
+- `latest_bar_valid=false` 时暂停指标和评分。`as_of`、`latest_bar_date`、`bars_received` 和 `dropped_bars` 说明计算日期和剔除范围。缺少完整 252 根日 K 时，保留 `position_actual`，暂停 52 周信号。
 - 量比基准为之前5根(不含当日)，缺量不会制造缩量；唐奇安突破阈值只含前20根。
 - 当日未收盘的 K 线(0.6.3):常规时段内 `kline --period day` 会带上当日未完成的 bar
   (实测 2026-11-24 TSLA 09:31 ET 的成交量 214 万,约为全天的 4.5%)。其成交量视为未定:
   量比不计算(JSON `volume_ratio: null`、`intraday_bar: true`),OBV / MFI 用已收盘的 K 线,
-  技术评分按可得满分 95 折算。没有做成交量外推——开盘后的成交节奏并不均匀。
+  盘中 `score_basis` 为 95，52 周窗口不足时再减 10。脚本不外推全天成交量。
   0.6.3 之前半天的量直接算量比,一律判成「缩量」(同一份实盘数据 0700.HK 11:00 HKT:
   修复前量比 0.23、MFI 11.7;修复后量比不可得、MFI 24.3 截至上一根收盘)。
 - 单元测试:单边涨跌边界值、Wilder RSI 对称序列=50、BOLL 与 statistics.pstdev 一致、
@@ -59,7 +60,7 @@ institution_up/down/total}`。分歧度 = (highest-lowest)/mean。
 `{name(中文名), ranking_code(不总存在), ratio, values[]}`;
 `values[]` **最新期在前**:`{period:"Q3 2026", year, fp_end, value, yoy}`。
 
-科目按精确别名匹配(如"营业收入"/"总负债")，不将利润率子串当作利润；排名用 `industry_ranking`(如 "1/49")。跨表比值检查报告期、年份和已提供的报告类型；金额单位/币种沿用同一报表来源，不执行外汇换算或独立货币核验。亏损时不将现金转化率解释为绿灯；关键指标不足不给稳健结论。
+精确匹配中英文科目。`Gross Profit Margin` 对应毛利率，`Liabilities(USD)` 对应总负债，`Current Liabilities` 不计入总负债。负债率和自由现金流与净利润比率核对报告期、年份、报告类型、`fp_end` 和币种。名称后缀和币种字段冲突时暂停该项计算。两侧均未标币种时保留同源计算，不执行汇率换算。
 实测可用科目:每股收益/ROE/营业收入/净利润/毛利率/净利率/总资产/总负债/权益乘数/
 每股净资产/净债务/经营现金流/自由现金流/资本支出。
 
@@ -74,8 +75,10 @@ institution_up/down/total}`。分歧度 = (highest-lowest)/mean。
 
 ### `intraday` — 分钟线(自带 VWAP)
 
-`[{time, price, avg_price(=VWAP), volume, turnover}]`,升序。`--date YYYYMMDD` 查历史,
-`--session intraday|all` 过滤盘前盘后。`get_vwap_analysis.py` 支持 `--session intraday|all`；常规时段未开盘时默认接口返回上一交易日常规时段分钟线，脚本以 `is_prior_session` 与日期标注提示并指引 `--session all`。
+支持分钟记录列表及 `timeshares` 对象。`--date` 接受 `YYYYMMDD` 或 `YYYY-MM-DD`。按市场当地日期核对并按分钟去重。指定日期无可用分时末值时，使用同日 `kline history --period 1m` 的累计成交额与成交量重算，输出 `source=kline_history_1m`。
+
+- `coverage_pct` 统计价格与均价的有效配对比例。`time_coverage_pct` 按美股常规时段应有的分钟数计算，含半日市和盘中进度。
+- `volume_coverage_pct` 将分钟成交量之和除以同日未复权日线量。`--session all` 不与常规日线对账。缺少分母或分钟成交量时该字段为空。
 
 ### `depth` — L2 盘口
 
@@ -506,6 +509,27 @@ finance-calendar 六类别同构(`{date, list:[{date, count, infos[]}]}`):
   aprice, hprice, currency_rate, timestamp}]}`
   - **ahpremium_rate<0 = H股折价**(如 -0.266 = H 比 A 便宜 26.6%)
   - 仅 A+H 双市场标的;非双市场返回空 klines
+
+## 模块⑨ 收盘信号、评分与回测（0.8.0）
+
+| 数据 | 来源与限制 | 输出 |
+| --- | --- | --- |
+| 方向 | 五类方向因子 | `factor_scores`、`directional_score`、`directional_signal` |
+| 数据质量 | 覆盖和缺项 | `coverage_pct`、`data_quality.level`、`data_quality.warnings` |
+| 资金 | 大单流入和流出 | `capital_flow.ratio`、`samples`、`percentile`、`basis` |
+| 波动率 | ATM IV 与同期限 HV | `volatility_score`、`volatility.iv_hv_ratio` |
+| 风险扣分 | 财报与大盘 | `event_risk_score`、`applied_penalty` |
+| 综合信号 | 方向分减去实际扣分 | `composite_score`、`signal` |
+| 校准 | 训练期因子与随后标的收益的分组相关性 | `calibration`、模型文件内的 `valid_from` 和 `profiles` |
+
+`analyze_buy_sell.py` 与 `scan_watchlist.py --full` 可用 `--record` 保留当天收盘观测。
+`signal_history.py` 按股票和交易日去重，`signal_model.py` 负责共用的方向分及权重选择。
+完整扫描的 `score_quality` 对应单票的 `data_quality`，`dashboard_error_count` 与扫描失败数分别统计。
+
+`backtest_signals.py` 默认从 `kline --period day --adjust forward` 逐日复算技术分。
+`--mode dashboard` 读取本地 SQLite 中当日保存的因子，`--input` 可从 JSON 完全离线运行。
+`capital --flow` 只提供日内序列，不能恢复过往每天的收盘资金快照。无历史时不回填当前值。
+`--calibrate` 在样本外与基础权重做对照。详见 [输入结构、验证结果与限制](../docs/feat-2026-12-12-v080.md)。
 
 ## 模块⑨:入场纪律检查器 check_entry_rules.py（28条军规，0.6.0口径）
 

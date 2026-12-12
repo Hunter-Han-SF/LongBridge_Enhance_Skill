@@ -23,15 +23,17 @@ for _sub in ("", "technical", "decision"):
     sys.path.insert(0, os.path.join(_SCRIPTS, _sub))
 sys.path.insert(0, _HERE)
 
-import indicators  # noqa: E402
 import analyze_buy_sell as dash  # noqa: E402
+import indicators  # noqa: E402
 
 
 def _aligned_cross(closes: list[float]) -> str | None:
     """独立参考实现: 显式尾部对齐后在近 3 根内找 DIF/DEA 交叉。"""
     ef = indicators.ema_series(closes, 12)
     es = indicators.ema_series(closes, 26)
-    dif = [a - b for a, b in zip(ef, es) if a is not None and b is not None]
+    if len(ef) != len(es):
+        raise AssertionError('EMA 序列长度不一致')
+    dif = [a - b for i, a in enumerate(ef) if a is not None and (b := es[i]) is not None]
     dea = [d for d in indicators.ema_series(dif, 9) if d is not None]
     dif_aligned = dif[-len(dea):]
     cross = None
@@ -96,14 +98,16 @@ class TestCapitalScoreScaleFree(unittest.TestCase):
         score, _ = self._run({"net": {"large": 5e7},
                               "capital_in": {"large": 6e8},
                               "capital_out": {"large": 5.5e8}})
+        if score is None:
+            self.fail('完整的大单流量应有资金评分')
         self.assertGreater(score, 50.0)
         self.assertLess(score, 100.0)
 
-    def test_extreme_imbalance_full_score(self):
+    def test_large_imbalance_preserves_headroom(self):
         score, _ = self._run({"net": {"large": 4e8},
                               "capital_in": {"large": 7e8},
                               "capital_out": {"large": 3e8}})
-        self.assertEqual(score, 100.0)
+        self.assertEqual(score, 70.0)  # 0.8.0 无收盘历史时按完整区间连续计分。
 
     def test_zero_net_no_division_error(self):
         score, _ = self._run({"net": {"large": 0}, "capital_in": {}, "capital_out": {}})

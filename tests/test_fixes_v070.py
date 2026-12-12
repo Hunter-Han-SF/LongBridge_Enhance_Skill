@@ -19,10 +19,10 @@ for _sub in ("", "quote", "decision", "market", "technical", "fundamental", "cal
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import common  # noqa: E402
 import calc_iv_percentile as pct_mod  # noqa: E402
 import calc_iv_rank as rank_mod  # noqa: E402
 import calc_option_pnl as pnl_mod  # noqa: E402
+import common  # noqa: E402
 import get_iv_history as iv_hist  # noqa: E402
 import get_option_strategy as strat_mod  # noqa: E402
 
@@ -52,7 +52,10 @@ def _make_bars(n: int = 290) -> list[dict]:
     """构造波动率逐段变化的正股日线序列，保证 rolling HV30 区间非退化。"""
     bars = []
     px = 100.0
+    day = datetime(2025, 9, 2).date()
     for i in range(n):
+        while not common.us_trading_day(day):
+            day += timedelta(days=1)
         amp = 0.006 if (i // 35) % 2 == 0 else 0.022
         ret = amp if (i % 2 == 0) else -amp * 0.85
         px = px * math.exp(ret)
@@ -62,8 +65,9 @@ def _make_bars(n: int = 290) -> list[dict]:
             "low": round(px * 0.995, 2),
             "close": round(px, 2),
             "volume": 1000000,
-            "time": f"2026-01-{(i % 28) + 1:02d}T16:00:00Z",
+            "time": day.isoformat(),
         })
+        day += timedelta(days=1)
     return bars
 
 
@@ -150,9 +154,9 @@ class TestOptionSellerStrategiesV070(unittest.TestCase):
 
         with patch.object(strat_mod, "get_underlying_price", return_value=100.0), \
              patch.object(strat_mod, "get_option_chain", return_value=chain), \
-             patch.object(strat_mod, "days_to_years", return_value=0.0):
-            with self.assertRaisesRegex(ValueError, "已过期"):
-                strat_mod.build_strategy("AAPL.US", "2026-11-20", "BULL_PUT_SPREAD", target_delta=0.20)
+             patch.object(strat_mod, "days_to_years", return_value=0.0), \
+             self.assertRaisesRegex(ValueError, "已过期"):
+            strat_mod.build_strategy("AAPL.US", "2026-11-20", "BULL_PUT_SPREAD", target_delta=0.20)
 
         put_only_chain = [dict(r, call_iv=None) for r in chain]
         with patch.object(strat_mod, "get_underlying_price", return_value=100.0), \
@@ -194,7 +198,7 @@ class TestOptionSellerStrategiesV070(unittest.TestCase):
         self.assertEqual(ok["liquidity"]["low_oi_legs"], [])
 
     def test_analyze_pnl_quiet_suppresses_stdout(self):
-        chain = [dict(strike=95.0, put_last=2.0), dict(strike=90.0, put_last=0.8)]
+        chain = [{'strike': 95.0, 'put_last': 2.0}, {'strike': 90.0, 'put_last': 0.8}]
         legs = [
             {"underlying": "AAPL.US", "expiry": "2027-02-19", "strike": 95.0, "type": "PUT", "action": "SELL", "quantity": 1},
             {"underlying": "AAPL.US", "expiry": "2027-02-19", "strike": 90.0, "type": "PUT", "action": "BUY", "quantity": 1},
@@ -274,7 +278,7 @@ class TestIVAutoCaptureAndColdStartV070(unittest.TestCase):
                 "data_points": 2,
                 "appended_today": True,
                 "date_range": "2026-11-24 ~ 2026-11-25",
-                "history_file": f"/tmp/{sym}.json",
+                "history_file": f"{sym}.json",
                 "series": [
                     {"date": "2026-11-24", "atm_iv_pct": 24.0, "tenor_days": 30},
                     {"date": "2026-11-25", "atm_iv_pct": 26.5, "tenor_days": 30},
@@ -330,10 +334,10 @@ class TestIVAutoCaptureAndColdStartV070(unittest.TestCase):
         self.assertIsNotNone(pc["hv_proxy_percentile"])
 
     def test_full_iv_rank_restored_and_gap_continuity_warning(self):
-        # 构造 20 天记录，最后两条相隔 25 天以触发断档提醒
+        # 19 个有效交易日，随后留出长断档。
         series = [
             {"date": f"2026-10-{d:02d}", "atm_iv_pct": 20.0 + d, "tenor_days": 30}
-            for d in range(1, 20)
+            for d in range(1, 28) if datetime(2026, 10, d).weekday() < 5
         ] + [
             {"date": "2026-11-25", "atm_iv_pct": 35.0, "tenor_days": 30,
              "observed_at": "2026-11-25T11:00:00-05:00"}
